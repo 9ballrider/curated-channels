@@ -10,6 +10,17 @@
    version.txt, commit, tag (vX.Y.Z) and push. Newest entry first. */
 const CHANGELOG = [
   {
+    version: '1.4.0', date: '2026-12-08',
+    changes: [
+      'New since your last visit: each channel in the sidebar shows how many new videos it has, and new videos get a NEW tag. You can also filter to just the new ones.',
+      'Saved searches: search inside a channel, click “Save search”, and it appears under that channel in the sidebar. Saved searches are included when you export a channel.',
+      'Length and date filters: under 10 min, 10–30 min or over 30 min, and past week, month or year.',
+      'Up next: hover over a video and click “+ Up next” to line it up. Reorder the list, play it all, and watched videos leave the list.',
+      'Autoplay: when a video ends, the next one starts after 5 seconds (Up next first, then the next video in the channel). You can cancel, or turn it off.',
+      'Send feedback: report a bug or idea from the sidebar, on GitHub or by copying it into a message.',
+    ],
+  },
+  {
     version: '1.3.0', date: '2026-12-08',
     changes: [
       'Search now understands AND, OR and parentheses, like Google: "second brain" (obsidian OR notion) -beginner.',
@@ -68,8 +79,14 @@ const state = {
   creators: LS.get('creators', {}),     // channelId -> creator
   watched: new Set(LS.get('watched', [])),
   progress: LS.get('progress', {}),     // videoId -> seconds watched (unfinished videos only)
-  prefs: Object.assign({ shorts: '60', sort: 'newest' }, LS.get('prefs', {})),
+  prefs: Object.assign({ shorts: '60', sort: 'newest', length: 'any', date: 'any', autoplay: true }, LS.get('prefs', {})),
   activeId: LS.get('activeId', null),
+  view: 'channel',                      // 'channel' or 'queue'
+  queue: LS.get('queue', []),           // "Up next": video ids in play order
+  queueVideos: {},                      // videoId -> video, for queued videos from any channel
+  meta: {},                             // creatorId -> [{id, t, d}] newest first, for "new" counts
+  prevSeen: {},                         // channelId -> when you'd last opened it, before this visit
+  activeSearchId: null,
   videos: [],
   query: '',
   creatorFilter: null,
@@ -85,15 +102,24 @@ function save() {
 }
 if (!state.prefs.watchFilter) state.prefs.watchFilter = state.prefs.hideWatched ? 'unwatched' : 'all';
 delete state.prefs.hideWatched;
+// Channels from before v1.4 start counting new videos from now, not from the beginning.
+state.curations.forEach(c => { if (!c.seenAt) c.seenAt = Date.now(); if (!c.searches) c.searches = []; });
 
 function saveWatched() { LS.set('watched', [...state.watched]); }
 function saveProgress() { LS.set('progress', state.progress); }
+function saveQueue() { LS.set('queue', state.queue); }
 // Marking watched or unwatched both clear saved progress, so the next play starts fresh.
+// A watched video also leaves "Up next".
 function setWatched(id, on) {
   if (on) state.watched.add(id); else state.watched.delete(id);
   delete state.progress[id];
   saveWatched();
   saveProgress();
+  if (on && state.queue.includes(id)) {
+    state.queue = state.queue.filter(x => x !== id);
+    saveQueue();
+    renderSidebar();
+  }
 }
 const WATCHED_AT = 0.9; // counts as watched once 90% has been played
 function activeCuration() { return state.curations.find(c => c.id === state.activeId) || null; }
@@ -124,6 +150,7 @@ const DB = {
     });
   },
   byCreator(cid) { return this.req('readonly', s => s.index('creatorId').getAll(cid)); },
+  get(id) { return this.req('readonly', s => s.get(id)); },
   idsByCreator(cid) { return this.req('readonly', s => s.index('creatorId').getAllKeys(cid)); },
   put(list) { return this.req('readwrite', s => { list.forEach(v => s.put(v)); }); },
   deleteCreator(cid) {
@@ -294,32 +321,81 @@ async function syncCreator(c, progress) {
   return newIds.length;
 }
 
-async function syncCuration({ force = false, onlyIds = null } = {}) {
-  const cur = activeCuration();
-  if (!cur || state.syncing || !state.apiKey) return;
-  const ids = (onlyIds || cur.creatorIds).filter(id => state.creators[id] &&
-    (force || onlyIds || !state.creators[id].complete || Date.now() - state.creators[id].syncedAt > STALE_MS));
-  if (!ids.length) return;
+const isStale = id => state.creators[id] &&
+  (!state.creators[id].complete || Date.now() - state.creators[id].syncedAt > STALE_MS);
+
+// Downloads new videos for the given creators, one at a time. quiet = no status line
+// (used for channels you aren't looking at).
+async function runSync(ids, { quiet = false } = {}) {
+  ids = ids.filter(id => state.creators[id]);
+  if (state.syncing || !state.apiKey || !ids.length) return;
   state.syncing = true;
-  setStatus('Checking for new videos…');
   updateRefreshBtn();
+  const say = msg => { if (!quiet) setStatus(msg); };
+  say('Checking for new videos…');
   let added = 0;
   try {
     for (const id of ids) {
-      added += await syncCreator(state.creators[id], setStatus);
-      if (state.activeId === cur.id) { await loadVideos(); renderFeed(); }
+      const n = await syncCreator(state.creators[id], say);
+      added += n;
+      if (n) {
+        await loadMeta(id);
+        if (activeCuration()?.creatorIds.includes(id)) { await loadVideos(); renderFeed(); }
+        renderSidebar();
+      }
     }
-    setStatus(added ? `Added ${added.toLocaleString()} videos.` : 'Up to date.');
-    setTimeout(() => setStatus(''), 4000);
+    if (!quiet) {
+      say(added ? `Added ${added.toLocaleString()} videos.` : 'Up to date.');
+      setTimeout(() => setStatus(''), 4000);
+    }
   } catch (e) {
     setStatus('');
     toast(e.message, true);
   } finally {
     state.syncing = false;
     updateRefreshBtn();
-    if (state.activeId === cur.id) { await loadVideos(); renderFeed(); renderChips(); }
+    if (activeCuration() && state.view === 'channel') { await loadVideos(); renderFeed(); renderChips(); }
     renderSidebar();
   }
+}
+
+// The open channel first (with a status line), then every other channel quietly,
+// so the sidebar's new-video counts stay current.
+async function syncCuration({ force = false } = {}) {
+  const cur = activeCuration();
+  if (cur) await runSync(cur.creatorIds.filter(id => force || isStale(id)));
+  await runSync([...new Set(state.curations.flatMap(c => c.creatorIds))].filter(isStale), { quiet: true });
+}
+
+/* ---------- New since your last visit ---------- */
+async function loadMeta(cid) {
+  const vids = await DB.byCreator(cid);
+  state.meta[cid] = vids.map(v => ({ id: v.id, t: Date.parse(v.publishedAt) || 0, d: v.duration })).sort((a, b) => b.t - a.t);
+}
+async function loadAllMeta() {
+  const ids = [...new Set(state.curations.flatMap(c => c.creatorIds))].filter(id => !state.meta[id]);
+  await Promise.all(ids.map(loadMeta));
+}
+const shortLimit = () => (state.prefs.shorts === 'show' ? 0 : Number(state.prefs.shorts));
+
+// Unwatched videos published since you last opened the channel (Shorts left out if hidden).
+function newCount(cur) {
+  const lim = shortLimit();
+  let n = 0;
+  for (const id of cur.creatorIds) {
+    for (const m of state.meta[id] || []) {
+      if (m.t <= cur.seenAt) break;
+      if (!state.watched.has(m.id) && !(lim && m.d > 0 && m.d <= lim)) n++;
+    }
+  }
+  return n;
+}
+// In the open channel, "new" means published since the visit before this one.
+function isNew(v) {
+  const cur = activeCuration();
+  if (!cur || state.watched.has(v.id)) return false;
+  const since = state.prevSeen[cur.id] ?? cur.seenAt;
+  return (Date.parse(v.publishedAt) || 0) > since;
 }
 
 /* ---------- Search ---------- */
@@ -528,8 +604,18 @@ function filteredVideos() {
   let list = state.videos;
   if (state.creatorFilter) list = list.filter(v => v.creatorId === state.creatorFilter);
   list = list.filter(v => !isShort(v));
+  const len = state.prefs.length;
+  if (len === 'short') list = list.filter(v => v.duration > 0 && v.duration < 600);
+  else if (len === 'mid') list = list.filter(v => v.duration >= 600 && v.duration <= 1800);
+  else if (len === 'long') list = list.filter(v => v.duration > 1800);
+  const days = { week: 7, month: 31, year: 366 }[state.prefs.date];
+  if (days) {
+    const cutoff = Date.now() - days * 86400000;
+    list = list.filter(v => (Date.parse(v.publishedAt) || 0) >= cutoff);
+  }
   const wf = state.prefs.watchFilter;
-  if (wf === 'unwatched') list = list.filter(v => !state.watched.has(v.id));
+  if (wf === 'new') list = list.filter(isNew);
+  else if (wf === 'unwatched') list = list.filter(v => !state.watched.has(v.id));
   else if (wf === 'progress') list = list.filter(v => !state.watched.has(v.id) && state.progress[v.id]);
   else if (wf === 'watched') list = list.filter(v => state.watched.has(v.id));
   const sort = state.prefs.sort;
@@ -631,11 +717,88 @@ document.addEventListener('keydown', e => {
 /* ---------- Rendering ---------- */
 function renderSidebar() {
   const nav = document.getElementById('curation-list');
-  nav.innerHTML = state.curations.map(c => `
-    <button class="cur-item ${c.id === state.activeId ? 'active' : ''}" data-id="${c.id}">
-      <span>${esc(c.name)}</span><span class="count">${c.creatorIds.length}</span>
-    </button>`).join('');
-  nav.querySelectorAll('.cur-item').forEach(b => b.addEventListener('click', () => selectCuration(b.dataset.id)));
+  const qn = state.queue.length;
+  const inChannel = state.view === 'channel';
+  nav.innerHTML = `
+    <button class="cur-item ${state.view === 'queue' ? 'active' : ''}" id="nav-queue">
+      <span>▶ Up next</span>${qn ? `<span class="count">${qn}</span>` : ''}
+    </button>
+    <div class="nav-label">Channels</div>` +
+    state.curations.map(c => {
+      const n = c.id === state.activeId && inChannel ? 0 : newCount(c);
+      const active = inChannel && c.id === state.activeId;
+      return `
+      <button class="cur-item ${active && !state.activeSearchId ? 'active' : ''}" data-id="${c.id}" title="${n ? `${n} new since your last visit` : ''}">
+        <span>${esc(c.name)}</span>${n ? `<span class="new-count">${n > 99 ? '99+' : n}</span>` : ''}
+      </button>` + c.searches.map(s => `
+      <div class="search-item ${active && state.activeSearchId === s.id ? 'active' : ''}">
+        <button class="search-open" data-cur="${c.id}" data-search="${s.id}" title="${esc(s.query)}">⌕ ${esc(s.name)}</button>
+        <button class="search-del" data-cur="${c.id}" data-search="${s.id}" title="Remove this saved search" aria-label="Remove saved search">×</button>
+      </div>`).join('');
+    }).join('');
+  nav.querySelector('#nav-queue').onclick = showQueue;
+  nav.querySelectorAll('.cur-item[data-id]').forEach(b => b.addEventListener('click', () => selectCuration(b.dataset.id)));
+  nav.querySelectorAll('.search-open').forEach(b => b.addEventListener('click', () => openSavedSearch(b.dataset.cur, b.dataset.search)));
+  nav.querySelectorAll('.search-del').forEach(b => b.addEventListener('click', () => deleteSavedSearch(b.dataset.cur, b.dataset.search)));
+}
+
+/* ---------- Saved searches ---------- */
+function savedSearchFor(cur, query) { return cur?.searches.find(s => s.query === query.trim()) || null; }
+
+function saveCurrentSearch() {
+  const cur = activeCuration();
+  const q = state.query.trim();
+  if (!cur || !q) return;
+  if (savedSearchFor(cur, q)) { toast('This search is already saved.'); return; }
+  const name = prompt('Name this saved search:', q.length > 40 ? q.slice(0, 40) + '…' : q);
+  if (!name || !name.trim()) return;
+  const s = { id: uid(), name: name.trim(), query: q };
+  cur.searches.push(s);
+  state.activeSearchId = s.id;
+  save();
+  renderSidebar();
+  updateSaveBtn();
+  toast(`Saved “${s.name}” under ${cur.name}.`);
+}
+
+async function openSavedSearch(curId, searchId) {
+  const cur = state.curations.find(c => c.id === curId);
+  const s = cur?.searches.find(x => x.id === searchId);
+  if (!s) return;
+  if (state.view !== 'channel' || state.activeId !== curId) {
+    await selectCuration(curId, { query: s.query, searchId });
+    return;
+  }
+  state.activeSearchId = searchId;
+  state.query = s.query;
+  state.shown = PAGE;
+  if (state.prefs.sort === 'newest') setSort('relevance');
+  const input = document.getElementById('search');
+  if (input) input.value = s.query;
+  renderSidebar();
+  updateSaveBtn();
+  renderFeed();
+}
+
+function deleteSavedSearch(curId, searchId) {
+  const cur = state.curations.find(c => c.id === curId);
+  const s = cur?.searches.find(x => x.id === searchId);
+  if (!s || !confirm(`Remove the saved search “${s.name}”?`)) return;
+  cur.searches = cur.searches.filter(x => x.id !== searchId);
+  if (state.activeSearchId === searchId) state.activeSearchId = null;
+  save();
+  renderSidebar();
+  updateSaveBtn();
+}
+
+function updateSaveBtn() {
+  const b = document.getElementById('save-search');
+  if (!b) return;
+  const q = state.query.trim();
+  const saved = savedSearchFor(activeCuration(), q);
+  b.classList.toggle('hidden', !q);
+  b.disabled = !!saved;
+  b.textContent = saved ? '★ Saved' : '☆ Save search';
 }
 
 function renderMain() {
@@ -662,6 +825,7 @@ function renderMain() {
     main.querySelector('#first-cur').onclick = newCuration;
     return;
   }
+  if (state.view === 'queue') { renderQueueView(main); return; }
   const p = state.prefs;
   main.innerHTML = `
     <div class="head">
@@ -678,6 +842,9 @@ function renderMain() {
     <div class="toolbar">
       <div class="search"><input id="search" type="search" placeholder="Search videos in ${esc(cur.name)}…   (press / to focus)" value="${esc(state.query)}" autocomplete="off"></div>
       <button class="btn" id="search-help" title="Search tips" aria-label="Search tips">?</button>
+      <button class="btn hidden" id="save-search" title="Keep this search under the channel in the sidebar">☆ Save search</button>
+    </div>
+    <div class="toolbar">
       <select id="sort" title="Sort">
         <option value="relevance">Best match</option>
         <option value="newest">Newest</option>
@@ -689,8 +856,21 @@ function renderMain() {
         <option value="60">Hide Shorts (1 min or less)</option>
         <option value="180">Hide Shorts (3 min or less)</option>
       </select>
+      <select id="length" title="Length">
+        <option value="any">Any length</option>
+        <option value="short">Under 10 min</option>
+        <option value="mid">10–30 min</option>
+        <option value="long">Over 30 min</option>
+      </select>
+      <select id="date" title="Upload date">
+        <option value="any">Any time</option>
+        <option value="week">Past week</option>
+        <option value="month">Past month</option>
+        <option value="year">Past year</option>
+      </select>
       <select id="watch-filter" title="Watched status">
         <option value="all">All videos</option>
+        <option value="new">New since last visit</option>
         <option value="unwatched">Not watched yet</option>
         <option value="progress">In progress</option>
         <option value="watched">Watched</option>
@@ -717,6 +897,10 @@ function renderMain() {
       const had = !!state.query.trim();
       state.query = e.target.value;
       const has = !!state.query.trim();
+      // Editing the text of a saved search turns it back into an ordinary search.
+      const s = cur.searches.find(x => x.id === state.activeSearchId);
+      if (s && s.query !== state.query.trim()) { state.activeSearchId = null; renderSidebar(); }
+      updateSaveBtn();
       // Switch to "Best match" when a search starts, back to "Newest" when cleared.
       if (!had && has && state.prefs.sort === 'newest') setSort('relevance');
       if (had && !has && state.prefs.sort === 'relevance') setSort('newest');
@@ -728,6 +912,13 @@ function renderMain() {
   main.querySelector('#shorts').onchange = e => { state.prefs.shorts = e.target.value; save(); state.shown = PAGE; renderFeed(); };
   main.querySelector('#watch-filter').value = p.watchFilter;
   main.querySelector('#watch-filter').onchange = e => { state.prefs.watchFilter = e.target.value; save(); state.shown = PAGE; renderFeed(); };
+  for (const key of ['length', 'date']) {
+    const el = main.querySelector('#' + key);
+    el.value = p[key];
+    el.onchange = () => { state.prefs[key] = el.value; save(); state.shown = PAGE; renderFeed(); };
+  }
+  main.querySelector('#save-search').onclick = saveCurrentSearch;
+  updateSaveBtn();
   main.querySelector('#more').onclick = () => { state.shown += PAGE; renderFeed(); };
   const feedEl = main.querySelector('#feed');
   feedEl.addEventListener('click', e => {
@@ -738,10 +929,15 @@ function renderMain() {
       renderFeed();
       return;
     }
-    openPlayer(card.dataset.id);
+    if (e.target.closest('.queue-toggle')) {
+      toggleQueue(state.videos.find(v => v.id === card.dataset.id));
+      renderFeed();
+      return;
+    }
+    openPlayer(card.dataset.id, { from: 'feed' });
   });
   feedEl.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && e.target.classList.contains('card')) openPlayer(e.target.dataset.id);
+    if (e.key === 'Enter' && e.target.classList.contains('card')) openPlayer(e.target.dataset.id, { from: 'feed' });
   });
   updateRefreshBtn();
   renderChips();
@@ -818,9 +1014,12 @@ function card(v, q) {
   const c = state.creators[v.creatorId];
   const w = state.watched.has(v.id);
   const p = !w && state.progress[v.id] && v.duration ? Math.min(100, (state.progress[v.id] / v.duration) * 100) : 0;
+  const queued = state.queue.includes(v.id);
   return `<div class="card ${w ? 'is-watched' : ''}" data-id="${v.id}" role="button" tabindex="0">
     <div class="thumb"><img src="${esc(v.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer">
       <button class="watch-toggle ${w ? 'on' : ''}" title="${w ? 'Mark as unwatched' : 'Mark as watched'}">${w ? '✓ Watched' : 'Mark watched'}</button>
+      ${isNew(v) ? '<span class="badge new">NEW</span>' : ''}
+      <button class="queue-toggle ${queued ? 'on' : ''}" title="${queued ? 'Remove from Up next' : 'Add to Up next'}">${queued ? '✓ Up next' : '+ Up next'}</button>
       ${v.duration ? `<span class="badge">${fmtDuration(v.duration)}</span>` : ''}
       ${p ? `<div class="progress"><div style="width:${p.toFixed(1)}%"></div></div>` : ''}</div>
     <div class="card-title">${highlight(v.title, q)}</div>
@@ -829,12 +1028,20 @@ function card(v, q) {
 }
 
 /* ---------- Actions ---------- */
-async function selectCuration(id) {
+async function selectCuration(id, { query = '', searchId = null } = {}) {
+  state.view = 'channel';
   state.activeId = id;
-  state.query = '';
+  state.query = query;
+  state.activeSearchId = searchId;
   state.creatorFilter = null;
   state.shown = PAGE;
-  if (state.prefs.sort === 'relevance') state.prefs.sort = 'newest';
+  state.prefs.sort = query ? 'relevance' : (state.prefs.sort === 'relevance' ? 'newest' : state.prefs.sort);
+  // Videos stay marked NEW for the rest of this visit; the next visit counts from now.
+  const cur = activeCuration();
+  if (cur) {
+    if (state.prevSeen[id] === undefined) state.prevSeen[id] = cur.seenAt;
+    cur.seenAt = Date.now();
+  }
   save();
   renderSidebar();
   await loadVideos();
@@ -846,13 +1053,16 @@ async function loadVideos() {
   const cur = activeCuration();
   if (!cur) { state.videos = []; return; }
   const lists = await Promise.all(cur.creatorIds.map(id => DB.byCreator(id)));
+  cur.creatorIds.forEach((id, i) => {
+    state.meta[id] = lists[i].map(v => ({ id: v.id, t: Date.parse(v.publishedAt) || 0, d: v.duration })).sort((a, b) => b.t - a.t);
+  });
   state.videos = lists.flat().map(prep);
 }
 
 function newCuration() {
   const name = prompt('Name your new channel (for example: AI, Woodworking, Cooking):');
   if (!name || !name.trim()) return;
-  const c = { id: uid(), name: name.trim(), creatorIds: [] };
+  const c = { id: uid(), name: name.trim(), creatorIds: [], seenAt: Date.now(), searches: [] };
   state.curations.push(c);
   save();
   selectCuration(c.id).then(manageCreators);
@@ -982,6 +1192,106 @@ function manageCreators() {
   drawLists();
 }
 
+/* ---------- Up next (queue) ---------- */
+function toggleQueue(v) {
+  if (!v) return;
+  if (state.queue.includes(v.id)) {
+    state.queue = state.queue.filter(x => x !== v.id);
+  } else {
+    state.queue.push(v.id);
+    state.queueVideos[v.id] = v;
+    toast('Added to Up next.');
+  }
+  saveQueue();
+  renderSidebar();
+}
+
+// Loads the queued videos (they can come from any channel). Drops any that are gone.
+async function loadQueueVideos() {
+  const missing = state.queue.filter(id => !state.queueVideos[id]);
+  const found = await Promise.all(missing.map(id => DB.get(id)));
+  found.forEach((v, i) => { if (v) state.queueVideos[missing[i]] = prep(v); });
+  const before = state.queue.length;
+  state.queue = state.queue.filter(id => state.queueVideos[id]);
+  if (state.queue.length !== before) saveQueue();
+}
+
+async function showQueue() {
+  state.view = 'queue';
+  await loadQueueVideos();
+  renderSidebar();
+  renderMain();
+}
+
+function renderQueueView(main) {
+  const items = state.queue.map(id => state.queueVideos[id]).filter(Boolean);
+  main.innerHTML = `
+    <div class="head">
+      <h1>Up next</h1>
+      <div class="head-actions">
+        <button class="btn primary" id="play-all" ${items.length ? '' : 'disabled'}>▶ Play all</button>
+        <label class="autoplay-label"><input type="checkbox" id="autoplay-q" ${state.prefs.autoplay ? 'checked' : ''}> Autoplay next</label>
+        <button class="btn danger" id="clear-queue" ${items.length ? '' : 'disabled'}>Clear</button>
+      </div>
+    </div>
+    <p class="muted small">Add videos from any channel with “+ Up next”. They play in this order and leave the list once you've watched them.</p>
+    <div class="queue-list" id="queue-list">${items.length ? items.map((v, i) => {
+      const c = state.creators[v.creatorId];
+      return `<div class="queue-row" data-id="${v.id}">
+        <span class="queue-num">${i + 1}</span>
+        <button class="queue-thumb" data-play="${v.id}" aria-label="Play"><img src="${esc(v.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer">
+          ${v.duration ? `<span class="badge">${fmtDuration(v.duration)}</span>` : ''}</button>
+        <div class="queue-info"><button class="queue-title" data-play="${v.id}">${esc(v.title)}</button>
+          <div class="muted small">${esc(c ? c.title : '')} · ${ago(v.publishedAt)}</div></div>
+        <div class="queue-actions">
+          <button class="btn" data-move="-1" ${i === 0 ? 'disabled' : ''} title="Move up" aria-label="Move up">▲</button>
+          <button class="btn" data-move="1" ${i === items.length - 1 ? 'disabled' : ''} title="Move down" aria-label="Move down">▼</button>
+          <button class="btn" data-remove title="Remove" aria-label="Remove">✕</button>
+        </div>
+      </div>`;
+    }).join('') : '<div class="empty">Nothing here yet. Hover over a video and click “+ Up next”.</div>'}</div>`;
+
+  main.querySelector('#play-all').onclick = () => items[0] && openPlayer(items[0].id, { from: 'queue' });
+  main.querySelector('#autoplay-q').onchange = e => { state.prefs.autoplay = e.target.checked; save(); };
+  main.querySelector('#clear-queue').onclick = () => {
+    if (!confirm('Remove everything from Up next?')) return;
+    state.queue = [];
+    saveQueue();
+    renderSidebar();
+    renderMain();
+  };
+  main.querySelector('#queue-list').addEventListener('click', e => {
+    const row = e.target.closest('.queue-row');
+    if (!row) return;
+    const id = row.dataset.id;
+    if (e.target.closest('[data-play]')) { openPlayer(id, { from: 'queue' }); return; }
+    const mv = e.target.closest('[data-move]');
+    if (mv) {
+      const i = state.queue.indexOf(id), j = i + Number(mv.dataset.move);
+      if (j < 0 || j >= state.queue.length) return;
+      [state.queue[i], state.queue[j]] = [state.queue[j], state.queue[i]];
+    } else if (e.target.closest('[data-remove]')) {
+      state.queue = state.queue.filter(x => x !== id);
+    } else return;
+    saveQueue();
+    renderSidebar();
+    renderMain();
+  });
+}
+
+// What plays after `id`: Up next comes first; otherwise the next unwatched video
+// in the channel list you started from.
+function nextVideoId(id, feedOrder) {
+  const q = state.queue.find(x => x !== id && state.queueVideos[x]);
+  if (q) return q;
+  if (!feedOrder) return null;
+  for (let i = feedOrder.indexOf(id) + 1; i > 0 && i < feedOrder.length; i++) {
+    if (!state.watched.has(feedOrder[i])) return feedOrder[i];
+  }
+  return null;
+}
+function findVideo(id) { return state.videos.find(x => x.id === id) || state.queueVideos[id] || null; }
+
 let ytReady = null;
 function loadYT() {
   if (window.YT && window.YT.Player) return Promise.resolve();
@@ -996,10 +1306,14 @@ function loadYT() {
   return ytReady;
 }
 
-function openPlayer(id) {
-  const v = state.videos.find(x => x.id === id);
+// from: 'feed' (a channel list) or 'queue'. feedOrder is the channel list as it was
+// when you pressed play, so autoplay keeps going in that order.
+function openPlayer(id, { from = 'feed', feedOrder = null } = {}) {
+  const v = findVideo(id);
   if (!v) return;
+  if (from === 'feed' && !feedOrder && state.view === 'channel') feedOrder = filteredVideos().map(x => x.id);
   const c = state.creators[v.creatorId];
+  let countdown = null;
   const saved = state.progress[v.id] || 0;
   const resumeAt = saved > 10 && (!v.duration || saved < v.duration - 10) ? Math.floor(saved) : 0;
   let player = null, timer = null, closed = false;
@@ -1021,25 +1335,66 @@ function openPlayer(id) {
       <div class="muted">${esc(c ? c.title : '')} · ${compact.format(v.views)} views · ${new Date(v.publishedAt).toLocaleDateString()}</div>
       <div class="player-actions">
         <button class="btn" id="watch-toggle"></button>
+        <button class="btn" id="queue-btn"></button>
         ${resumeAt ? `<button class="btn" id="start-over">Start over (resumed at ${fmtDuration(resumeAt)})</button>` : ''}
         <a class="btn" href="https://www.youtube.com/watch?v=${esc(v.id)}${resumeAt ? '&t=' + resumeAt : ''}" target="_blank" rel="noopener noreferrer">Open on YouTube</a>
+        <label class="autoplay-label"><input type="checkbox" id="autoplay" ${state.prefs.autoplay ? 'checked' : ''}> Autoplay next</label>
       </div>
+      <div class="upnext" id="upnext"></div>
       <div class="desc">${linkify(v.description) || '<span class="muted">No description.</span>'}</div>
     </div>`, {
     wide: true,
     onClose: () => {
       closed = true;
+      clearInterval(countdown);
       record();
       clearInterval(timer);
       try { player?.destroy(); } catch { /* already gone */ }
-      renderFeed();
+      if (state.view === 'queue') renderMain(); else renderFeed();
     },
   });
 
   const btn = modal.querySelector('#watch-toggle');
-  function updateBtn() { btn.textContent = state.watched.has(v.id) ? '✓ Watched (mark as unwatched)' : 'Mark as watched'; }
-  updateBtn();
+  function updateBtn() { btn.textContent = state.watched.has(v.id) ? '✓ Watched (mark as unwatched)' : 'Mark as watched'; drawUpNext(); }
   btn.onclick = () => { setWatched(v.id, !state.watched.has(v.id)); updateBtn(); };
+
+  const qbtn = modal.querySelector('#queue-btn');
+  const drawQueueBtn = () => { qbtn.textContent = state.queue.includes(v.id) ? '✓ In Up next' : '+ Up next'; };
+  qbtn.onclick = () => { toggleQueue(v); drawQueueBtn(); drawUpNext(); };
+  drawQueueBtn();
+
+  modal.querySelector('#autoplay').onchange = e => { state.prefs.autoplay = e.target.checked; save(); };
+
+  const upEl = modal.querySelector('#upnext');
+  const playNext = nextId => openPlayer(nextId, { from: state.queue.includes(nextId) ? 'queue' : from, feedOrder });
+  // Shows what plays next. secondsLeft: the countdown after a video ends.
+  function drawUpNext(secondsLeft = null) {
+    const nextId = nextVideoId(v.id, feedOrder);
+    const nv = nextId && findVideo(nextId);
+    if (!nv) { upEl.innerHTML = ''; return; }
+    upEl.innerHTML = `<span class="muted">${secondsLeft != null ? `Playing next in ${secondsLeft}…` : 'Up next:'}</span>
+      <b>${esc(nv.title)}</b>
+      <button class="btn" id="play-next">Play now</button>
+      ${secondsLeft != null ? '<button class="btn ghost" id="cancel-next">Cancel</button>' : ''}`;
+    upEl.querySelector('#play-next').onclick = () => playNext(nextId);
+    const cancel = upEl.querySelector('#cancel-next');
+    if (cancel) cancel.onclick = () => { clearInterval(countdown); countdown = null; stayHere = true; drawUpNext(); };
+  }
+  // YouTube can report "ended" more than once, so Cancel has to stick for this video.
+  let stayHere = false;
+  function onEnded() {
+    if (!state.prefs.autoplay || countdown || stayHere) return;
+    const nextId = nextVideoId(v.id, feedOrder);
+    if (!nextId || !findVideo(nextId)) return;
+    let left = 5;
+    drawUpNext(left);
+    countdown = setInterval(() => {
+      left--;
+      if (left <= 0) { clearInterval(countdown); countdown = null; playNext(nextId); }
+      else drawUpNext(left);
+    }, 1000);
+  }
+  updateBtn();
 
   const so = modal.querySelector('#start-over');
   if (so) so.onclick = () => {
@@ -1060,7 +1415,10 @@ function openPlayer(id) {
       events: {
         onStateChange: e => {
           if (e.data === YT.PlayerState.PAUSED) record();
-          if (e.data === YT.PlayerState.ENDED && !state.watched.has(v.id)) { setWatched(v.id, true); updateBtn(); }
+          if (e.data === YT.PlayerState.ENDED) {
+            if (!state.watched.has(v.id)) { setWatched(v.id, true); updateBtn(); }
+            onEnded();
+          }
         },
       },
     });
@@ -1141,7 +1499,11 @@ function exportChannels(curations) {
   }
   const data = {
     app: 'curated-channels', version: 1, exportedAt: new Date().toISOString(),
-    curations: curations.map(c => ({ name: c.name, creatorIds: c.creatorIds.filter(id => creators[id]) })),
+    curations: curations.map(c => ({
+      name: c.name,
+      creatorIds: c.creatorIds.filter(id => creators[id]),
+      searches: (c.searches || []).map(s => ({ name: s.name, query: s.query })),
+    })),
     creators,
   };
   const label = curations.length === 1
@@ -1191,13 +1553,17 @@ async function importChannels(file) {
     const name = String(cur?.name || '').trim();
     if (!name) continue;
     const ids = (Array.isArray(cur.creatorIds) ? cur.creatorIds : []).filter(id => validId(id) && state.creators[id]);
+    const searches = (Array.isArray(cur.searches) ? cur.searches : [])
+      .map(s => ({ name: String(s?.name || '').trim().slice(0, 80), query: String(s?.query || '').trim().slice(0, 500) }))
+      .filter(s => s.name && s.query);
     const existing = state.curations.find(c => c.name.toLowerCase() === name.toLowerCase());
     if (existing) {
       ids.forEach(id => { if (!existing.creatorIds.includes(id)) existing.creatorIds.push(id); });
+      searches.forEach(s => { if (!existing.searches.some(x => x.query === s.query)) existing.searches.push({ id: uid(), ...s }); });
       merged++;
       firstId = firstId || existing.id;
     } else {
-      const c = { id: uid(), name, creatorIds: [...new Set(ids)] };
+      const c = { id: uid(), name, creatorIds: [...new Set(ids)], seenAt: Date.now(), searches: searches.map(s => ({ id: uid(), ...s })) };
       state.curations.push(c);
       created++;
       firstId = firstId || c.id;
@@ -1240,6 +1606,67 @@ function showSearchHelp() {
     s.dispatchEvent(new Event('input'));
     s.focus();
   });
+}
+
+/* ---------- Feedback ---------- */
+const REPO = 'https://github.com/9ballrider/curated-channels';
+
+function openFeedback() {
+  const modal = openModal(`
+    <h2>Send feedback</h2>
+    <p class="help" style="margin-top:0">Found a bug or have an idea? Write it here, then send it either way below.</p>
+    <div class="field">
+      <select id="fb-type" class="select">
+        <option value="Bug">Something's broken</option>
+        <option value="Idea">Idea or request</option>
+        <option value="Question">Question</option>
+      </select>
+    </div>
+    <textarea id="fb-text" class="textarea" rows="6" placeholder="What happened, or what would you like? If something broke, what were you doing just before?"></textarea>
+    <div class="muted small" style="margin:6px 0 14px">Your app version (v${esc(APP_VERSION)}) and browser are added automatically. Nothing else is included: no API key, channels or watch history.</div>
+    <div class="player-actions">
+      <button class="btn primary" id="fb-github">Post on GitHub</button>
+      <button class="btn" id="fb-copy">Copy to send another way</button>
+    </div>
+    <div class="muted small">“Post on GitHub” needs a free GitHub account, and posts are public. “Copy” lets you paste it into a text or email instead.</div>
+    <div id="fb-msg" class="small" style="margin-top:8px"></div>`);
+  const text = modal.querySelector('#fb-text');
+  const type = modal.querySelector('#fb-type');
+  const msg = modal.querySelector('#fb-msg');
+  text.focus();
+
+  const browser = () => {
+    const ua = navigator.userAgent;
+    const name = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Other';
+    const os = /Windows/.test(ua) ? 'Windows' : /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac OS/.test(ua) ? 'Mac' : /Linux/.test(ua) ? 'Linux' : 'Other';
+    return `${name} on ${os}`;
+  };
+  const compose = () => {
+    const body = text.value.trim();
+    if (!body) { msg.textContent = 'Write something first.'; text.focus(); return null; }
+    const first = body.split('\n')[0];
+    return {
+      title: `[${type.value}] ${first.length > 70 ? first.slice(0, 70) + '…' : first}`,
+      body: `${body}\n\n---\nApp version: v${APP_VERSION}\nBrowser: ${browser()}`,
+    };
+  };
+  modal.querySelector('#fb-github').onclick = () => {
+    const f = compose();
+    if (!f) return;
+    const url = `${REPO}/issues/new?` + new URLSearchParams({ title: f.title, body: f.body });
+    window.open(url, '_blank', 'noopener');
+    msg.textContent = 'GitHub opened in a new tab. Click “Create” there to send it.';
+  };
+  modal.querySelector('#fb-copy').onclick = async () => {
+    const f = compose();
+    if (!f) return;
+    try {
+      await navigator.clipboard.writeText(`Curated Channels feedback: ${f.title}\n\n${f.body}`);
+      msg.textContent = 'Copied. Paste it into a message to send it.';
+    } catch {
+      msg.textContent = "Couldn't copy automatically. Select the text above and copy it by hand.";
+    }
+  };
 }
 
 /* ---------- Versions ---------- */
@@ -1298,12 +1725,15 @@ document.getElementById('new-curation').onclick = () => {
   newCuration();
 };
 document.getElementById('open-settings').onclick = openSettings;
+const feedbackBtn = document.getElementById('open-feedback');
+if (feedbackBtn) feedbackBtn.onclick = openFeedback;
 const importBtn = document.getElementById('import-channels');
 const exportAllBtn = document.getElementById('export-all');
 if (importBtn) importBtn.onclick = pickImportFile;
 if (exportAllBtn) exportAllBtn.onclick = () => exportChannels(state.curations);
 renderQuota();
 renderSidebar();
+Promise.all([loadAllMeta(), loadQueueVideos()]).then(renderSidebar).catch(() => {});
 if (state.activeId && activeCuration()) selectCuration(state.activeId);
 else { state.activeId = state.curations[0]?.id || null; if (state.activeId) selectCuration(state.activeId); else renderMain(); }
 announceUpdate();
