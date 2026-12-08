@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Curated Channels</title>
+<meta name="description" content="Build your own YouTube channels from the creators you choose, then browse and search only their videos.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%236aa8ff'/%3E%3Cpath d='M12 9l12 7-12 7z' fill='%230f1115'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">Curated Channels</div>
+    <nav id="curation-list"></nav>
+    <button id="new-curation" class="btn ghost">+ New channel</button>
+    <button id="import-channels" class="btn ghost">Import channels</button>
+    <button id="export-all" class="btn ghost">Export all channels</button>
+    <div class="sidebar-foot">
+      <div id="quota" class="muted small"></div>
+      <button id="open-settings" class="btn ghost">Settings</button>
+    </div>
+  </aside>
+  <main id="main"></main>
+</div>
+<div id="modal-root"></div>
+<div id="toast" class="toast hidden" role="status"></div>
+<script src="app.js"></script>
+</body>
+</html>
