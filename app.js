@@ -10,6 +10,15 @@
    version.txt, commit, tag (vX.Y.Z) and push. Newest entry first. */
 const CHANGELOG = [
   {
+    version: '1.2.0', date: '2026-12-08',
+    changes: [
+      'Smarter search: adding words no longer hides results. Videos with all your words come first, then videos with some of them, below a divider.',
+      'Rarer words count for more, and matches in the title rank above matches in the description.',
+      'Short words like “AI” or “2.0” only match whole words, so “AI” no longer finds “said”.',
+      'Put words in quotes to require an exact phrase, like "second brain".',
+    ],
+  },
+  {
     version: '1.1.0', date: '2026-12-08',
     changes: [
       'The version number now shows at the bottom of the sidebar. Click it to see what changed.',
@@ -310,34 +319,72 @@ function norm(s) { return (s || '').toLowerCase().normalize('NFD').replace(/[̀-
 function stem(t) { return t.length > 3 && t.endsWith('s') && !t.endsWith('ss') ? t.slice(0, -1) : t; }
 function escRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
+/* How search works:
+   - Words are ranked, not all required. Videos with every word come first,
+     then videos with some of them, so adding words never hides good results.
+   - Rarer words count for more, and title matches beat tag and description matches.
+   - "Quoted phrases" must appear. -word leaves out videos with that word.
+   - Common words like "the" or "how" don't pull in videos on their own. */
+const STOPWORDS = new Set(('a an and are as at be but by can do does for from how i in into is it its my ' +
+  'of on or so that the this to vs was we what when where who why will with you your').split(' '));
+
+// Words match from the start of a word, so "network" finds "networks". Short words
+// (3 letters or fewer, like "ai" or "2.0") must be the whole word, so "ai" skips "said".
+// With full = true the match runs to the end of the word, for highlighting.
+function termRegex(text, full = false) {
+  const words = text.split(' ');
+  const last = words.length - 1;
+  return '(?<![a-z0-9])' + words.map((w, i) => {
+    if (i < last) return escRe(w);
+    if (w.length <= 3) return escRe(w) + '(?![a-z0-9])';
+    return escRe(stem(w)) + (full ? '[a-z0-9]*' : '');
+  }).join('\\s+');
+}
+
 function parseQuery(q) {
-  const terms = [], excludes = [];
+  const words = [], phrases = [], excludes = [];
   const re = /(-?)"([^"]+)"|(-?)(\S+)/g;
   let m;
   while ((m = re.exec(q))) {
     const neg = (m[1] || m[3]) === '-';
-    const t = stem(norm((m[2] ?? m[4]).trim()));
-    if (!t || t === '-') continue;
-    (neg ? excludes : terms).push(t);
+    const quoted = m[2] != null;
+    const text = norm((quoted ? m[2] : m[4]).trim()).replace(/\s+/g, ' ');
+    if (!text || text === '-') continue;
+    const term = { text, re: new RegExp(termRegex(text)), hl: termRegex(text, true), stop: !quoted && STOPWORDS.has(text) };
+    (neg ? excludes : quoted ? phrases : words).push(term);
   }
-  return { terms, excludes, phrase: stem(norm(q.replace(/"/g, '').trim())) };
+  // A search made only of common words ("how to") still has to work.
+  if (words.length && words.every(w => w.stop)) words.forEach(w => { w.stop = false; });
+  const terms = [...phrases, ...words];
+  const all = norm(q.replace(/(^|\s)-("[^"]*"|\S+)/g, ' ').replace(/"/g, ' ')).trim().replace(/\s+/g, ' ');
+  return { terms, phrases, excludes, whole: terms.length > 1 && all ? new RegExp(termRegex(all)) : null };
 }
 
-function countOcc(hay, n) { let c = 0, i = 0; while ((i = hay.indexOf(n, i)) !== -1) { c++; i += n.length; } return c; }
-
-function scoreVideo(v, { terms, excludes, phrase }) {
-  for (const x of excludes) if (v._t.includes(x) || v._g.includes(x) || v._d.includes(x)) return -1;
-  let score = 0;
-  for (const t of terms) {
-    let s = 0;
-    if (v._t.includes(t)) s += 10 + (new RegExp('\\b' + escRe(t)).test(v._t) ? 5 : 0);
-    if (v._g.includes(t)) s += 6;
-    if (v._d.includes(t)) s += 2 + Math.min(countOcc(v._d, t) - 1, 3);
-    if (!s) return -1;
-    score += s;
+// Returns matching videos with v._score (higher is better) and v._full (has every word).
+function searchVideos(list, pq) {
+  const { terms, phrases, excludes, whole } = pq;
+  const rows = [];
+  for (const v of list) {
+    if (excludes.some(x => x.re.test(v._t) || x.re.test(v._g) || x.re.test(v._d))) continue;
+    // Bits: 4 = in title, 2 = in tags, 1 = in description.
+    const hits = terms.map(t => (t.re.test(v._t) ? 4 : 0) | (t.re.test(v._g) ? 2 : 0) | (t.re.test(v._d) ? 1 : 0));
+    if (phrases.some((_, i) => !hits[i])) continue;
+    if (terms.length && !terms.some((t, i) => hits[i] && !t.stop)) continue;
+    rows.push({ v, hits });
   }
-  if (terms.length > 1 && v._t.includes(phrase)) score += 12;
-  return score;
+  const n = Math.max(list.length, 1);
+  const weight = terms.map((t, i) => {
+    const df = rows.reduce((c, r) => c + (r.hits[i] ? 1 : 0), 0) || 1;
+    return Math.log(1 + n / df) * (t.stop ? 0.2 : 1);
+  });
+  return rows.map(({ v, hits }) => {
+    let s = 0;
+    hits.forEach((h, i) => { s += weight[i] * ((h & 4 ? 10 : 0) + (h & 2 ? 5 : 0) + (h & 1 ? 2 : 0)); });
+    if (whole) { if (whole.test(v._t)) s += 30; else if (whole.test(v._g) || whole.test(v._d)) s += 10; }
+    v._score = s;
+    v._full = terms.every((t, i) => t.stop || hits[i]);
+    return v;
+  });
 }
 
 function prep(v) {
@@ -360,18 +407,22 @@ function filteredVideos() {
   if (wf === 'unwatched') list = list.filter(v => !state.watched.has(v.id));
   else if (wf === 'progress') list = list.filter(v => !state.watched.has(v.id) && state.progress[v.id]);
   else if (wf === 'watched') list = list.filter(v => state.watched.has(v.id));
+  const sort = state.prefs.sort;
+  const by = {
+    relevance: (a, b) => b._score - a._score || b.publishedAt.localeCompare(a.publishedAt),
+    oldest: (a, b) => a.publishedAt.localeCompare(b.publishedAt),
+    views: (a, b) => b.views - a.views,
+    newest: (a, b) => b.publishedAt.localeCompare(a.publishedAt),
+  };
   const q = state.query.trim();
-  let sort = state.prefs.sort;
-  if (q) {
-    const pq = parseQuery(q);
-    if (pq.terms.length || pq.excludes.length) {
-      list = list.map(v => (v._score = scoreVideo(v, pq), v)).filter(v => v._score >= 0);
-      if (sort === 'relevance') return list.sort((a, b) => b._score - a._score || b.publishedAt.localeCompare(a.publishedAt));
-    }
+  const pq = q ? parseQuery(q) : null;
+  if (pq && (pq.terms.length || pq.excludes.length)) {
+    // Videos with every word first, then partial matches, each in the chosen order.
+    const cmp = by[sort] || by.newest;
+    return searchVideos(list, pq).sort((a, b) => (b._full - a._full) || cmp(a, b));
   }
-  if (sort === 'oldest') return [...list].sort((a, b) => a.publishedAt.localeCompare(b.publishedAt));
-  if (sort === 'views') return [...list].sort((a, b) => b.views - a.views);
-  return [...list].sort((a, b) => b.publishedAt.localeCompare(a.publishedAt));
+  list.forEach(v => { v._full = true; });
+  return [...list].sort(sort === 'relevance' ? by.newest : (by[sort] || by.newest));
 }
 
 /* ---------- Formatting ---------- */
@@ -390,10 +441,19 @@ function ago(iso) {
   return 'just now';
 }
 function highlight(text, q) {
-  const { terms } = parseQuery(q || '');
+  const terms = parseQuery(q || '').terms.filter(t => !t.stop);
   if (!terms.length) return esc(text);
-  const re = new RegExp('(' + terms.map(escRe).sort((a, b) => b.length - a.length).join('|') + ')', 'gi');
-  return text.split(re).map((part, i) => (i % 2 ? '<mark>' + esc(part) + '</mark>' : esc(part))).join('');
+  const re = new RegExp('(' + terms.sort((a, b) => b.text.length - a.text.length).map(t => t.hl).join('|') + ')', 'gi');
+  // Match against the same accent-free text search uses, then mark the original characters.
+  const plain = norm(text);
+  if (plain.length !== text.length) return text.split(re).map((part, i) => (i % 2 ? '<mark>' + esc(part) + '</mark>' : esc(part))).join('');
+  let out = '', last = 0;
+  for (const m of plain.matchAll(re)) {
+    if (!m[0]) continue;
+    out += esc(text.slice(last, m.index)) + '<mark>' + esc(text.slice(m.index, m.index + m[0].length)) + '</mark>';
+    last = m.index + m[0].length;
+  }
+  return out + esc(text.slice(last));
 }
 function linkify(text) {
   return esc(text).replace(/https?:\/\/[^\s<]+/g, u => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
@@ -596,29 +656,42 @@ function renderFeed() {
   const list = filteredVideos();
   const q = state.query.trim();
   const total = state.videos.length;
-  count.textContent = q
-    ? `${list.length.toLocaleString()} ${list.length === 1 ? 'video matches' : 'videos match'} “${q}”`
-    : `${list.length.toLocaleString()} ${list.length === 1 ? 'video' : 'videos'}` + (list.length !== total ? ` (of ${total.toLocaleString()} saved)` : '');
+  const fullCount = q ? list.filter(v => v._full).length : list.length;
+  const partCount = list.length - fullCount;
+  const nv = n => `${n.toLocaleString()} ${n === 1 ? 'video' : 'videos'}`;
+  count.textContent = !q
+    ? nv(list.length) + (list.length !== total ? ` (of ${total.toLocaleString()} saved)` : '')
+    : partCount
+      ? `${nv(fullCount)} with all of “${q}” · ${partCount.toLocaleString()} more with some of the words`
+      : `${nv(list.length)} ${list.length === 1 ? 'matches' : 'match'} “${q}”`;
   if (!list.length) {
     feed.innerHTML = `<div class="empty" style="grid-column:1/-1">${
       total ? 'Nothing matches. Try fewer or different words.' : (state.syncing ? 'Fetching videos…' : 'No videos saved yet. Click Refresh.')}</div>`;
     more.classList.add('hidden');
     return;
   }
-  feed.innerHTML = list.slice(0, state.shown).map(v => {
-    const c = state.creators[v.creatorId];
-    const w = state.watched.has(v.id);
-    const p = !w && state.progress[v.id] && v.duration ? Math.min(100, (state.progress[v.id] / v.duration) * 100) : 0;
-    return `<div class="card ${w ? 'is-watched' : ''}" data-id="${v.id}" role="button" tabindex="0">
-      <div class="thumb"><img src="${esc(v.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer">
-        <button class="watch-toggle ${w ? 'on' : ''}" title="${w ? 'Mark as unwatched' : 'Mark as watched'}">${w ? '✓ Watched' : 'Mark watched'}</button>
-        ${v.duration ? `<span class="badge">${fmtDuration(v.duration)}</span>` : ''}
-        ${p ? `<div class="progress"><div style="width:${p.toFixed(1)}%"></div></div>` : ''}</div>
-      <div class="card-title">${highlight(v.title, q)}</div>
-      <div class="card-meta">${esc(c ? c.title : '')}<br>${compact.format(v.views)} views · ${ago(v.publishedAt)}${p ? ` · ${Math.round(p)}% watched` : ''}</div>
-    </div>`;
+  feed.innerHTML = list.slice(0, state.shown).map((v, i) => {
+    // Divider where the videos with every word end and partial matches begin.
+    const divider = q && !v._full && (i === 0 || list[i - 1]._full)
+      ? `<div class="divider">${fullCount ? 'Videos with some of your words' : 'No video has all of your words. These have some of them:'}</div>`
+      : '';
+    return divider + card(v, q);
   }).join('');
   more.classList.toggle('hidden', list.length <= state.shown);
+}
+
+function card(v, q) {
+  const c = state.creators[v.creatorId];
+  const w = state.watched.has(v.id);
+  const p = !w && state.progress[v.id] && v.duration ? Math.min(100, (state.progress[v.id] / v.duration) * 100) : 0;
+  return `<div class="card ${w ? 'is-watched' : ''}" data-id="${v.id}" role="button" tabindex="0">
+    <div class="thumb"><img src="${esc(v.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer">
+      <button class="watch-toggle ${w ? 'on' : ''}" title="${w ? 'Mark as unwatched' : 'Mark as watched'}">${w ? '✓ Watched' : 'Mark watched'}</button>
+      ${v.duration ? `<span class="badge">${fmtDuration(v.duration)}</span>` : ''}
+      ${p ? `<div class="progress"><div style="width:${p.toFixed(1)}%"></div></div>` : ''}</div>
+    <div class="card-title">${highlight(v.title, q)}</div>
+    <div class="card-meta">${esc(c ? c.title : '')}<br>${compact.format(v.views)} views · ${ago(v.publishedAt)}${p ? ` · ${Math.round(p)}% watched` : ''}</div>
+  </div>`;
 }
 
 /* ---------- Actions ---------- */
