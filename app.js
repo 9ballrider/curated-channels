@@ -10,6 +10,16 @@
    version.txt, commit, tag (vX.Y.Z) and push. Newest entry first. */
 const CHANGELOG = [
   {
+    version: '1.5.0', date: '2026-12-08',
+    changes: [
+      'Sub-channels: split a channel into topics, like 3D Printing › Layerling. Click “+ Sub-channel”, give it a name and a rule written like a search, and check the live preview. A sub-channel uses all of the channel’s creators.',
+      'Click ▸ next to a channel in the sidebar to see its sub-channels. A sub-channel with new videos shows a small NEW flag.',
+      'Saved searches now appear as chips above the videos, in the channel or sub-channel where you saved them. Click ✎ to rename, change or delete one, or to turn it into a sub-channel.',
+      'Sharing: click Export in a channel to choose which channels to share. You can include sub-channels one by one or use Select all. Saved searches are never shared.',
+      'Backup: Settings › Back up everything saves all your channels, sub-channels, saved searches and watch history in one file, and restores them on another computer.',
+    ],
+  },
+  {
     version: '1.4.0', date: '2026-12-08',
     changes: [
       'New since your last visit: each channel in the sidebar shows how many new videos it has, and new videos get a NEW tag. You can also filter to just the new ones.',
@@ -75,7 +85,9 @@ const LS = {
 
 const state = {
   apiKey: LS.get('apiKey', ''),
-  curations: LS.get('curations', []),   // [{id, name, creatorIds: []}]
+  // [{id, name, creatorIds, seenAt, searches: [{id, name, query}],
+  //   subs: [{id, name, query, seenAt, searches}]}]  (subs = sub-channels)
+  curations: LS.get('curations', []),
   creators: LS.get('creators', {}),     // channelId -> creator
   watched: new Set(LS.get('watched', [])),
   progress: LS.get('progress', {}),     // videoId -> seconds watched (unfinished videos only)
@@ -85,8 +97,10 @@ const state = {
   queue: LS.get('queue', []),           // "Up next": video ids in play order
   queueVideos: {},                      // videoId -> video, for queued videos from any channel
   meta: {},                             // creatorId -> [{id, t, d}] newest first, for "new" counts
-  prevSeen: {},                         // channelId -> when you'd last opened it, before this visit
+  prevSeen: {},                         // channel or sub-channel id -> when you'd last opened it, before this visit
+  activeSubId: null,                    // open sub-channel, or null for the whole channel
   activeSearchId: null,
+  expanded: new Set(LS.get('expanded', [])), // channels whose sub-channels show in the sidebar
   videos: [],
   query: '',
   creatorFilter: null,
@@ -103,7 +117,13 @@ function save() {
 if (!state.prefs.watchFilter) state.prefs.watchFilter = state.prefs.hideWatched ? 'unwatched' : 'all';
 delete state.prefs.hideWatched;
 // Channels from before v1.4 start counting new videos from now, not from the beginning.
-state.curations.forEach(c => { if (!c.seenAt) c.seenAt = Date.now(); if (!c.searches) c.searches = []; });
+state.curations.forEach(c => {
+  if (!c.seenAt) c.seenAt = Date.now();
+  if (!c.searches) c.searches = [];
+  if (!c.subs) c.subs = [];
+  c.subs.forEach(s => { if (!s.seenAt) s.seenAt = Date.now(); if (!s.searches) s.searches = []; });
+});
+function saveExpanded() { LS.set('expanded', [...state.expanded]); }
 
 function saveWatched() { LS.set('watched', [...state.watched]); }
 function saveProgress() { LS.set('progress', state.progress); }
@@ -123,6 +143,9 @@ function setWatched(id, on) {
 }
 const WATCHED_AT = 0.9; // counts as watched once 90% has been played
 function activeCuration() { return state.curations.find(c => c.id === state.activeId) || null; }
+function activeSub() { return activeCuration()?.subs.find(s => s.id === state.activeSubId) || null; }
+// What's open: a sub-channel, or else the whole channel. Saved searches belong to it.
+function activeScope() { return activeSub() || activeCuration(); }
 function uid() { return Math.random().toString(36).slice(2, 10); }
 
 /* ---------- IndexedDB (video cache) ---------- */
@@ -355,6 +378,7 @@ async function runSync(ids, { quiet = false } = {}) {
     state.syncing = false;
     updateRefreshBtn();
     if (activeCuration() && state.view === 'channel') { await loadVideos(); renderFeed(); renderChips(); }
+    if (state.queue.some(id => !state.queueVideos[id])) await loadQueueVideos();
     renderSidebar();
   }
 }
@@ -368,9 +392,20 @@ async function syncCuration({ force = false } = {}) {
 }
 
 /* ---------- New since your last visit ---------- */
+// Oldest "last opened" time across all channels and sub-channels. Videos newer than
+// this keep their text in memory so sub-channel rules can be checked for new videos.
+function oldestSeen() {
+  let t = Infinity;
+  state.curations.forEach(c => { t = Math.min(t, c.seenAt, ...c.subs.map(s => s.seenAt)); });
+  return t;
+}
+function toMeta(vids, keepTextAfter) {
+  return vids.map(v => ({ id: v.id, t: Date.parse(v.publishedAt) || 0, d: v.duration, v: null, raw: v }))
+    .map(m => { if (m.t > keepTextAfter) m.v = m.raw._t ? m.raw : prep(m.raw); delete m.raw; return m; })
+    .sort((a, b) => b.t - a.t);
+}
 async function loadMeta(cid) {
-  const vids = await DB.byCreator(cid);
-  state.meta[cid] = vids.map(v => ({ id: v.id, t: Date.parse(v.publishedAt) || 0, d: v.duration })).sort((a, b) => b.t - a.t);
+  state.meta[cid] = toMeta(await DB.byCreator(cid), oldestSeen());
 }
 async function loadAllMeta() {
   const ids = [...new Set(state.curations.flatMap(c => c.creatorIds))].filter(id => !state.meta[id]);
@@ -378,23 +413,59 @@ async function loadAllMeta() {
 }
 const shortLimit = () => (state.prefs.shorts === 'show' ? 0 : Number(state.prefs.shorts));
 
-// Unwatched videos published since you last opened the channel (Shorts left out if hidden).
-function newCount(cur) {
+const countable = m => {
   const lim = shortLimit();
+  return !state.watched.has(m.id) && !(lim && m.d > 0 && m.d <= lim);
+};
+
+// A sub-channel's rule as a yes/no test. Plain words must all appear; AND, OR,
+// quotes and -word work as in search.
+const matcherCache = new Map();
+function subMatcher(query) {
+  if (matcherCache.has(query)) return matcherCache.get(query);
+  let fn;
+  const bq = parseBoolean(query);
+  if (bq) fn = v => evalNode(bq.root, v);
+  else {
+    const pq = parseQuery(query);
+    const need = pq.terms.filter(t => !t.stop);
+    const inV = (t, v) => t.re.test(v._t) || t.re.test(v._g) || t.re.test(v._d);
+    fn = v => need.every(t => inV(t, v)) && !pq.excludes.some(t => inV(t, v));
+  }
+  matcherCache.set(query, fn);
+  return fn;
+}
+
+// Sidebar count for a channel: unwatched videos published since you last opened it
+// (Shorts left out if hidden), minus ones you've already seen in one of its sub-channels.
+function newCount(cur) {
   let n = 0;
   for (const id of cur.creatorIds) {
     for (const m of state.meta[id] || []) {
       if (m.t <= cur.seenAt) break;
-      if (!state.watched.has(m.id) && !(lim && m.d > 0 && m.d <= lim)) n++;
+      if (!countable(m)) continue;
+      if (m.v && cur.subs.some(s => m.t <= s.seenAt && subMatcher(s.query)(m.v))) continue;
+      n++;
     }
   }
   return n;
 }
-// In the open channel, "new" means published since the visit before this one.
+// Whether a sub-channel has anything new since you last opened it.
+function subHasNew(cur, sub) {
+  const match = subMatcher(sub.query);
+  for (const id of cur.creatorIds) {
+    for (const m of state.meta[id] || []) {
+      if (m.t <= sub.seenAt) break;
+      if (countable(m) && m.v && match(m.v)) return true;
+    }
+  }
+  return false;
+}
+// In the open channel or sub-channel, "new" means published since the visit before this one.
 function isNew(v) {
-  const cur = activeCuration();
-  if (!cur || state.watched.has(v.id)) return false;
-  const since = state.prevSeen[cur.id] ?? cur.seenAt;
+  const scope = activeScope();
+  if (!scope || state.watched.has(v.id)) return false;
+  const since = state.prevSeen[scope.id] ?? scope.seenAt;
   return (Date.parse(v.publishedAt) || 0) > since;
 }
 
@@ -600,8 +671,14 @@ function isShort(v) {
   return p !== 'show' && v.duration > 0 && v.duration <= Number(p);
 }
 
+// The videos in what's open: the whole channel, or only those matching the sub-channel's rule.
+function scopeVideos() {
+  const sub = activeSub();
+  return sub ? state.videos.filter(subMatcher(sub.query)) : state.videos;
+}
+
 function filteredVideos() {
-  let list = state.videos;
+  let list = scopeVideos();
   if (state.creatorFilter) list = list.filter(v => v.creatorId === state.creatorFilter);
   list = list.filter(v => !isShort(v));
   const len = state.prefs.length;
@@ -717,7 +794,7 @@ document.addEventListener('keydown', e => {
 /* ---------- Rendering ---------- */
 function renderSidebar() {
   const nav = document.getElementById('curation-list');
-  const qn = state.queue.length;
+  const qn = state.queue.filter(id => state.queueVideos[id]).length;
   const inChannel = state.view === 'channel';
   nav.innerHTML = `
     <button class="cur-item ${state.view === 'queue' ? 'active' : ''}" id="nav-queue">
@@ -725,77 +802,212 @@ function renderSidebar() {
     </button>
     <div class="nav-label">Channels</div>` +
     state.curations.map(c => {
-      const n = c.id === state.activeId && inChannel ? 0 : newCount(c);
-      const active = inChannel && c.id === state.activeId;
+      const here = inChannel && c.id === state.activeId;
+      const n = here && !state.activeSubId ? 0 : newCount(c);
+      const open = state.expanded.has(c.id);
       return `
-      <button class="cur-item ${active && !state.activeSearchId ? 'active' : ''}" data-id="${c.id}" title="${n ? `${n} new since your last visit` : ''}">
-        <span>${esc(c.name)}</span>${n ? `<span class="new-count">${n > 99 ? '99+' : n}</span>` : ''}
-      </button>` + c.searches.map(s => `
-      <div class="search-item ${active && state.activeSearchId === s.id ? 'active' : ''}">
-        <button class="search-open" data-cur="${c.id}" data-search="${s.id}" title="${esc(s.query)}">⌕ ${esc(s.name)}</button>
-        <button class="search-del" data-cur="${c.id}" data-search="${s.id}" title="Remove this saved search" aria-label="Remove saved search">×</button>
-      </div>`).join('');
+      <div class="cur-row">
+        <button class="twisty ${open ? 'open' : ''}" data-toggle="${c.id}" aria-label="${open ? 'Hide' : 'Show'} sub-channels" title="${open ? 'Hide' : 'Show'} sub-channels">▸</button>
+        <button class="cur-item ${here && !state.activeSubId ? 'active' : ''}" data-id="${c.id}" title="${n ? `${n} new since your last visit` : ''}">
+          <span>${esc(c.name)}</span>${n ? `<span class="new-count">${n > 99 ? '99+' : n}</span>` : ''}
+        </button>
+      </div>` + (open ? c.subs.map(s => {
+        const isOpen = here && state.activeSubId === s.id;
+        const fresh = !isOpen && subHasNew(c, s);
+        return `
+        <button class="sub-item ${isOpen ? 'active' : ''}" data-cur="${c.id}" data-sub="${s.id}" title="${esc(s.query)}">
+          <span>› ${esc(s.name)}</span>${fresh ? '<span class="new-flag">NEW</span>' : ''}
+        </button>`;
+      }).join('') + `<button class="sub-item add-sub" data-addsub="${c.id}">+ Sub-channel</button>` : '');
     }).join('');
   nav.querySelector('#nav-queue').onclick = showQueue;
   nav.querySelectorAll('.cur-item[data-id]').forEach(b => b.addEventListener('click', () => selectCuration(b.dataset.id)));
-  nav.querySelectorAll('.search-open').forEach(b => b.addEventListener('click', () => openSavedSearch(b.dataset.cur, b.dataset.search)));
-  nav.querySelectorAll('.search-del').forEach(b => b.addEventListener('click', () => deleteSavedSearch(b.dataset.cur, b.dataset.search)));
+  nav.querySelectorAll('[data-toggle]').forEach(b => b.addEventListener('click', () => {
+    const id = b.dataset.toggle;
+    if (state.expanded.has(id)) state.expanded.delete(id); else state.expanded.add(id);
+    saveExpanded();
+    renderSidebar();
+  }));
+  nav.querySelectorAll('[data-sub]').forEach(b => b.addEventListener('click', () => selectCuration(b.dataset.cur, { subId: b.dataset.sub })));
+  nav.querySelectorAll('[data-addsub]').forEach(b => b.addEventListener('click', () => editSubChannel(b.dataset.addsub, null)));
 }
 
-/* ---------- Saved searches ---------- */
-function savedSearchFor(cur, query) { return cur?.searches.find(s => s.query === query.trim()) || null; }
-
-function saveCurrentSearch() {
-  const cur = activeCuration();
-  const q = state.query.trim();
-  if (!cur || !q) return;
-  if (savedSearchFor(cur, q)) { toast('This search is already saved.'); return; }
-  const name = prompt('Name this saved search:', q.length > 40 ? q.slice(0, 40) + '…' : q);
-  if (!name || !name.trim()) return;
-  const s = { id: uid(), name: name.trim(), query: q };
-  cur.searches.push(s);
-  state.activeSearchId = s.id;
-  save();
-  renderSidebar();
-  updateSaveBtn();
-  toast(`Saved “${s.name}” under ${cur.name}.`);
-}
-
-async function openSavedSearch(curId, searchId) {
+/* ---------- Sub-channels ---------- */
+// subId null = create a new sub-channel. prefill = {name, query} to start from.
+async function editSubChannel(curId, subId, prefill = null) {
   const cur = state.curations.find(c => c.id === curId);
-  const s = cur?.searches.find(x => x.id === searchId);
+  if (!cur) return;
+  const sub = subId ? cur.subs.find(s => s.id === subId) : null;
+  const start = sub || prefill || { name: '', query: '' };
+  // The preview needs this channel's videos, even if another channel is open.
+  const vids = cur.id === state.activeId
+    ? state.videos
+    : (await Promise.all(cur.creatorIds.map(id => DB.byCreator(id)))).flat().map(prep);
+  const modal = openModal(`
+    <h2>${sub ? 'Edit sub-channel' : `New sub-channel in ${esc(cur.name)}`}</h2>
+    <label class="field-label" for="sub-name">Name</label>
+    <input id="sub-name" class="textinput" placeholder="For example: Layerling" value="${esc(start.name)}" autocomplete="off">
+    <label class="field-label" for="sub-query">Show videos matching</label>
+    <input id="sub-query" class="textinput" placeholder='For example: layerling   or   obsidian OR "second brain"' value="${esc(start.query)}" autocomplete="off">
+    <div class="help small">Every word must appear. Use OR for alternatives, quotes for exact phrases and -word to leave things out.
+      It uses all of ${esc(cur.name)}'s creators.</div>
+    <div class="preview" id="sub-preview"></div>
+    <div class="player-actions" style="margin-top:16px">
+      <button class="btn primary" id="sub-save">${sub ? 'Save changes' : 'Create sub-channel'}</button>
+      <button class="btn" id="sub-cancel">Cancel</button>
+      ${sub ? '<button class="btn danger" id="sub-delete" style="margin-left:auto">Delete sub-channel</button>' : ''}
+    </div>
+    <div id="sub-msg" class="small"></div>`);
+  const nameEl = modal.querySelector('#sub-name');
+  const queryEl = modal.querySelector('#sub-query');
+  const preview = modal.querySelector('#sub-preview');
+  const msg = modal.querySelector('#sub-msg');
+  (start.name ? queryEl : nameEl).focus();
+
+  let t;
+  const drawPreview = () => {
+    const q = queryEl.value.trim();
+    if (!q) { preview.innerHTML = '<span class="muted">Type a rule to see which videos it picks.</span>'; return; }
+    const hits = vids.filter(subMatcher(q)).sort((a, b) => b.publishedAt.localeCompare(a.publishedAt));
+    preview.innerHTML = `<b>${hits.length.toLocaleString()} of ${vids.length.toLocaleString()} videos match</b>` +
+      (hits.length ? `<ul>${hits.slice(0, 5).map(v => `<li>${highlight(v.title, q)}</li>`).join('')}</ul>` +
+        (hits.length > 5 ? `<div class="muted">…and ${(hits.length - 5).toLocaleString()} more</div>` : '') : '');
+  };
+  queryEl.addEventListener('input', () => { clearTimeout(t); t = setTimeout(drawPreview, 150); });
+  drawPreview();
+
+  modal.querySelector('#sub-cancel').onclick = () => closeModal();
+  modal.querySelector('#sub-save').onclick = () => {
+    const name = nameEl.value.trim(), query = queryEl.value.trim();
+    if (!name) { msg.textContent = 'Give it a name.'; nameEl.focus(); return; }
+    if (!query) { msg.textContent = 'Add the words it should match.'; queryEl.focus(); return; }
+    if (cur.subs.some(s => s !== sub && s.name.toLowerCase() === name.toLowerCase())) { msg.textContent = `${cur.name} already has a sub-channel called “${name}”.`; return; }
+    let id = sub?.id;
+    if (sub) { sub.name = name; sub.query = query; }
+    else {
+      id = uid();
+      cur.subs.push({ id, name, query, seenAt: Date.now(), searches: [] });
+    }
+    state.expanded.add(cur.id);
+    saveExpanded();
+    save();
+    closeModal();
+    prefill?.onCreated?.();
+    selectCuration(cur.id, { subId: id });
+  };
+  const del = modal.querySelector('#sub-delete');
+  if (del) del.onclick = () => {
+    if (!confirm(`Delete the sub-channel “${sub.name}”? Its saved searches go with it. The videos stay in ${cur.name}.`)) return;
+    cur.subs = cur.subs.filter(s => s !== sub);
+    save();
+    closeModal();
+    selectCuration(cur.id);
+  };
+}
+
+/* ---------- Saved searches (chips above the videos) ---------- */
+function savedSearchFor(scope, query) { return scope?.searches.find(s => s.query === query.trim()) || null; }
+
+function renderSavedRow() {
+  const el = document.getElementById('saved-row');
+  const scope = activeScope();
+  if (!el || !scope) return;
+  if (!scope.searches.length) { el.innerHTML = ''; return; }
+  el.innerHTML = '<span class="muted small">Saved:</span>' + scope.searches.map(s => `
+    <span class="saved-chip ${state.activeSearchId === s.id ? 'active' : ''}">
+      <button class="saved-open" data-search="${s.id}" title="${esc(s.query)}">⌕ ${esc(s.name)}</button>
+      <button class="saved-edit" data-edit="${s.id}" title="Edit or delete this saved search" aria-label="Edit saved search">✎</button>
+    </span>`).join('');
+  el.querySelectorAll('[data-search]').forEach(b => b.onclick = () => applySavedSearch(b.dataset.search));
+  el.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSavedSearch(b.dataset.edit));
+}
+
+function applySavedSearch(searchId) {
+  const s = activeScope()?.searches.find(x => x.id === searchId);
   if (!s) return;
-  if (state.view !== 'channel' || state.activeId !== curId) {
-    await selectCuration(curId, { query: s.query, searchId });
-    return;
-  }
   state.activeSearchId = searchId;
   state.query = s.query;
   state.shown = PAGE;
   if (state.prefs.sort === 'newest') setSort('relevance');
   const input = document.getElementById('search');
   if (input) input.value = s.query;
-  renderSidebar();
+  renderSavedRow();
   updateSaveBtn();
   renderFeed();
 }
 
-function deleteSavedSearch(curId, searchId) {
-  const cur = state.curations.find(c => c.id === curId);
-  const s = cur?.searches.find(x => x.id === searchId);
-  if (!s || !confirm(`Remove the saved search “${s.name}”?`)) return;
-  cur.searches = cur.searches.filter(x => x.id !== searchId);
-  if (state.activeSearchId === searchId) state.activeSearchId = null;
+function saveCurrentSearch() {
+  const scope = activeScope();
+  const q = state.query.trim();
+  if (!scope || !q) return;
+  if (savedSearchFor(scope, q)) { toast('This search is already saved.'); return; }
+  const name = prompt('Name this saved search:', q.length > 40 ? q.slice(0, 40) + '…' : q);
+  if (!name || !name.trim()) return;
+  const s = { id: uid(), name: name.trim(), query: q };
+  scope.searches.push(s);
+  state.activeSearchId = s.id;
   save();
-  renderSidebar();
+  renderSavedRow();
   updateSaveBtn();
+  toast(`Saved “${s.name}” in ${scope.name}.`);
+}
+
+function editSavedSearch(searchId) {
+  const cur = activeCuration();
+  const scope = activeScope();
+  const s = scope?.searches.find(x => x.id === searchId);
+  if (!s) return;
+  const atTop = scope === cur; // only channel-level searches can become sub-channels
+  const modal = openModal(`
+    <h2>Edit saved search</h2>
+    <label class="field-label" for="ss-name">Name</label>
+    <input id="ss-name" class="textinput" value="${esc(s.name)}" autocomplete="off">
+    <label class="field-label" for="ss-query">Search words</label>
+    <input id="ss-query" class="textinput" value="${esc(s.query)}" autocomplete="off">
+    <div class="player-actions" style="margin-top:16px">
+      <button class="btn primary" id="ss-save">Save changes</button>
+      ${atTop ? '<button class="btn" id="ss-promote" title="Make this a sub-channel of ' + esc(cur.name) + ' instead">Turn into sub-channel</button>' : ''}
+      <button class="btn danger" id="ss-delete" style="margin-left:auto">Delete</button>
+    </div>
+    <div id="ss-msg" class="small"></div>`);
+  const nameEl = modal.querySelector('#ss-name');
+  const queryEl = modal.querySelector('#ss-query');
+  nameEl.focus();
+  modal.querySelector('#ss-save').onclick = () => {
+    const name = nameEl.value.trim(), query = queryEl.value.trim();
+    if (!name || !query) { modal.querySelector('#ss-msg').textContent = 'It needs a name and search words.'; return; }
+    s.name = name;
+    s.query = query;
+    save();
+    closeModal();
+    if (state.activeSearchId === s.id) applySavedSearch(s.id); else renderSavedRow();
+  };
+  modal.querySelector('#ss-delete').onclick = () => {
+    if (!confirm(`Delete the saved search “${s.name}”?`)) return;
+    scope.searches = scope.searches.filter(x => x !== s);
+    if (state.activeSearchId === s.id) state.activeSearchId = null;
+    save();
+    closeModal();
+    renderSavedRow();
+    updateSaveBtn();
+  };
+  const promote = modal.querySelector('#ss-promote');
+  if (promote) promote.onclick = () => {
+    closeModal();
+    // Opens the sub-channel editor filled in; the saved search is removed once it's created.
+    editSubChannel(cur.id, null, {
+      name: nameEl.value.trim() || s.name,
+      query: queryEl.value.trim() || s.query,
+      onCreated: () => { cur.searches = cur.searches.filter(x => x !== s); save(); },
+    });
+  };
 }
 
 function updateSaveBtn() {
   const b = document.getElementById('save-search');
   if (!b) return;
   const q = state.query.trim();
-  const saved = savedSearchFor(activeCuration(), q);
+  const saved = savedSearchFor(activeScope(), q);
   b.classList.toggle('hidden', !q);
   b.disabled = !!saved;
   b.textContent = saved ? '★ Saved' : '☆ Save search';
@@ -827,23 +1039,31 @@ function renderMain() {
   }
   if (state.view === 'queue') { renderQueueView(main); return; }
   const p = state.prefs;
+  const sub = activeSub();
+  const scopeName = sub ? sub.name : cur.name;
   main.innerHTML = `
     <div class="head">
-      <h1>${esc(cur.name)}</h1>
+      <h1>${sub ? `<button class="crumb" id="crumb">${esc(cur.name)}</button> <span class="muted">›</span> ${esc(sub.name)}` : esc(cur.name)}</h1>
       <div class="head-actions">
+        ${sub ? `
+        <button class="btn" id="edit-sub">Edit sub-channel</button>
+        <button class="btn" id="refresh">Refresh</button>` : `
         <button class="btn" id="manage">Creators (${cur.creatorIds.length})</button>
+        <button class="btn" id="add-sub">+ Sub-channel</button>
         <button class="btn" id="refresh">Refresh</button>
-        <button class="btn" id="export-one" title="Save this channel and its creators to a file you can share">Export</button>
+        <button class="btn" id="export-one" title="Choose channels to save to a file you can share">Export</button>
         <button class="btn" id="rename">Rename</button>
-        <button class="btn danger" id="delete">Delete</button>
+        <button class="btn danger" id="delete">Delete</button>`}
       </div>
     </div>
+    ${sub ? `<div class="muted small sub-rule">Showing videos in ${esc(cur.name)} that match <code>${esc(sub.query)}</code></div>` : ''}
     <div id="status" class="muted small"></div>
     <div class="toolbar">
-      <div class="search"><input id="search" type="search" placeholder="Search videos in ${esc(cur.name)}…   (press / to focus)" value="${esc(state.query)}" autocomplete="off"></div>
+      <div class="search"><input id="search" type="search" placeholder="Search within ${esc(scopeName)}…   (press / to focus)" value="${esc(state.query)}" autocomplete="off"></div>
       <button class="btn" id="search-help" title="Search tips" aria-label="Search tips">?</button>
-      <button class="btn hidden" id="save-search" title="Keep this search under the channel in the sidebar">☆ Save search</button>
+      <button class="btn hidden" id="save-search" title="Keep this search as a shortcut in ${esc(scopeName)}">☆ Save search</button>
     </div>
+    <div class="saved-row" id="saved-row"></div>
     <div class="toolbar">
       <select id="sort" title="Sort">
         <option value="relevance">Best match</option>
@@ -883,12 +1103,18 @@ function renderMain() {
 
   main.querySelector('#sort').value = p.sort;
   main.querySelector('#shorts').value = p.shorts;
-  main.querySelector('#manage').onclick = manageCreators;
   main.querySelector('#refresh').onclick = () => syncCuration({ force: true });
-  main.querySelector('#rename').onclick = renameCuration;
-  main.querySelector('#export-one').onclick = () => exportChannels([cur]);
   main.querySelector('#search-help').onclick = showSearchHelp;
-  main.querySelector('#delete').onclick = deleteCuration;
+  if (sub) {
+    main.querySelector('#crumb').onclick = () => selectCuration(cur.id);
+    main.querySelector('#edit-sub').onclick = () => editSubChannel(cur.id, sub.id);
+  } else {
+    main.querySelector('#manage').onclick = manageCreators;
+    main.querySelector('#add-sub').onclick = () => editSubChannel(cur.id, null);
+    main.querySelector('#rename').onclick = renameCuration;
+    main.querySelector('#export-one').onclick = () => openExportDialog(cur.id);
+    main.querySelector('#delete').onclick = deleteCuration;
+  }
 
   let t;
   main.querySelector('#search').addEventListener('input', e => {
@@ -898,8 +1124,10 @@ function renderMain() {
       state.query = e.target.value;
       const has = !!state.query.trim();
       // Editing the text of a saved search turns it back into an ordinary search.
-      const s = cur.searches.find(x => x.id === state.activeSearchId);
-      if (s && s.query !== state.query.trim()) { state.activeSearchId = null; renderSidebar(); }
+      const s = activeScope().searches.find(x => x.id === state.activeSearchId);
+      if (s && s.query !== state.query.trim()) state.activeSearchId = null;
+      if (!state.query.trim()) state.activeSearchId = null;
+      renderSavedRow();
       updateSaveBtn();
       // Switch to "Best match" when a search starts, back to "Newest" when cleared.
       if (!had && has && state.prefs.sort === 'newest') setSort('relevance');
@@ -919,6 +1147,7 @@ function renderMain() {
   }
   main.querySelector('#save-search').onclick = saveCurrentSearch;
   updateSaveBtn();
+  renderSavedRow();
   main.querySelector('#more').onclick = () => { state.shown += PAGE; renderFeed(); };
   const feedEl = main.querySelector('#feed');
   feedEl.addEventListener('click', e => {
@@ -985,7 +1214,7 @@ function renderFeed() {
   }
   const list = filteredVideos();
   const q = state.query.trim();
-  const total = state.videos.length;
+  const total = scopeVideos().length;
   const fullCount = q ? list.filter(v => v._full).length : list.length;
   const partCount = list.length - fullCount;
   const nv = n => `${n.toLocaleString()} ${n === 1 ? 'video' : 'videos'}`;
@@ -1028,19 +1257,27 @@ function card(v, q) {
 }
 
 /* ---------- Actions ---------- */
-async function selectCuration(id, { query = '', searchId = null } = {}) {
+// Opens a channel, or one of its sub-channels with subId.
+async function selectCuration(id, { subId = null, query = '', searchId = null } = {}) {
   state.view = 'channel';
   state.activeId = id;
+  state.activeSubId = subId;
   state.query = query;
   state.activeSearchId = searchId;
   state.creatorFilter = null;
   state.shown = PAGE;
   state.prefs.sort = query ? 'relevance' : (state.prefs.sort === 'relevance' ? 'newest' : state.prefs.sort);
   // Videos stay marked NEW for the rest of this visit; the next visit counts from now.
+  // Opening the whole channel also counts as seeing what's in its sub-channels.
   const cur = activeCuration();
   if (cur) {
-    if (state.prevSeen[id] === undefined) state.prevSeen[id] = cur.seenAt;
-    cur.seenAt = Date.now();
+    const now = Date.now();
+    const sub = activeSub();
+    for (const s of sub ? [sub] : [cur, ...cur.subs]) {
+      if (state.prevSeen[s.id] === undefined) state.prevSeen[s.id] = s.seenAt;
+      s.seenAt = now;
+    }
+    if (cur.subs.length && !state.expanded.has(id)) { state.expanded.add(id); saveExpanded(); }
   }
   save();
   renderSidebar();
@@ -1053,10 +1290,8 @@ async function loadVideos() {
   const cur = activeCuration();
   if (!cur) { state.videos = []; return; }
   const lists = await Promise.all(cur.creatorIds.map(id => DB.byCreator(id)));
-  cur.creatorIds.forEach((id, i) => {
-    state.meta[id] = lists[i].map(v => ({ id: v.id, t: Date.parse(v.publishedAt) || 0, d: v.duration })).sort((a, b) => b.t - a.t);
-  });
   state.videos = lists.flat().map(prep);
+  cur.creatorIds.forEach((id, i) => { state.meta[id] = toMeta(lists[i], -Infinity); });
 }
 
 function newCuration() {
@@ -1211,6 +1446,9 @@ async function loadQueueVideos() {
   const missing = state.queue.filter(id => !state.queueVideos[id]);
   const found = await Promise.all(missing.map(id => DB.get(id)));
   found.forEach((v, i) => { if (v) state.queueVideos[missing[i]] = prep(v); });
+  // Keep videos that haven't downloaded yet (say, right after restoring a backup);
+  // drop missing ones only once every creator's history is in.
+  if (Object.values(state.creators).some(c => !c.complete)) return;
   const before = state.queue.length;
   state.queue = state.queue.filter(id => state.queueVideos[id]);
   if (state.queue.length !== before) saveQueue();
@@ -1224,6 +1462,8 @@ async function showQueue() {
 }
 
 function renderQueueView(main) {
+  // Videos still downloading go to the end, so moving things only swaps visible rows.
+  state.queue = [...state.queue.filter(id => state.queueVideos[id]), ...state.queue.filter(id => !state.queueVideos[id])];
   const items = state.queue.map(id => state.queueVideos[id]).filter(Boolean);
   main.innerHTML = `
     <div class="head">
@@ -1454,10 +1694,12 @@ function openSettings() {
     </div>
     <div class="section">
       <h3>Backup</h3>
-      <div class="help">Saves all your channels and their creator lists to a file. Videos are re-downloaded after an import. To share one channel, use the Export button on that channel.</div>
+      <div class="help">Saves everything to a file: all channels, sub-channels, saved searches and your watch history
+        (watched videos, progress and Up next). Use it when switching browsers or computers. Your API key isn't included.
+        To share channels with a friend, use the Export button on a channel instead.</div>
       <div class="field" style="margin-top:8px">
-        <button class="btn" id="export">Export all channels</button>
-        <button class="btn" id="import">Import channels</button>
+        <button class="btn" id="export">Back up everything</button>
+        <button class="btn" id="import">Restore from a backup</button>
       </div>
     </div>`);
 
@@ -1483,40 +1725,101 @@ function openSettings() {
       msg.textContent = e.message;
     }
   };
-  modal.querySelector('#export').onclick = () => exportChannels(state.curations);
+  modal.querySelector('#export').onclick = exportBackup;
   modal.querySelector('#import').onclick = () => { closeModal(); pickImportFile(); };
 }
 
 /* ---------- Import / export ---------- */
-// Exports channels and their creator lists (not videos or watch history) as a JSON file.
-function exportChannels(curations) {
-  if (!curations.length) { toast('There are no channels to export yet.'); return; }
-  const ids = new Set(curations.flatMap(c => c.creatorIds));
-  const creators = {};
-  for (const id of ids) {
-    const c = state.creators[id];
-    if (c) creators[id] = { id: c.id, title: c.title, handle: c.handle, thumb: c.thumb, uploadsId: c.uploadsId, videoCount: c.videoCount };
-  }
-  const data = {
-    app: 'curated-channels', version: 1, exportedAt: new Date().toISOString(),
-    curations: curations.map(c => ({
-      name: c.name,
-      creatorIds: c.creatorIds.filter(id => creators[id]),
-      searches: (c.searches || []).map(s => ({ name: s.name, query: s.query })),
-    })),
-    creators,
-  };
-  const label = curations.length === 1
-    ? curations[0].name.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').toLowerCase() || 'channel'
-    : 'all-channels';
+function downloadJSON(data, filename) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-  a.download = `curated-channels-${label}-${ptDate()}.json`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  toast(curations.length === 1 ? `Exported “${curations[0].name}”.` : `Exported ${curations.length} channels.`);
+}
+function creatorsFor(curations) {
+  const out = {};
+  for (const id of new Set(curations.flatMap(c => c.creatorIds))) {
+    const c = state.creators[id];
+    if (c) out[id] = { id: c.id, title: c.title, handle: c.handle, thumb: c.thumb, uploadsId: c.uploadsId, videoCount: c.videoCount };
+  }
+  return out;
+}
+const slug = s => s.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').toLowerCase() || 'channel';
+
+// Share: the chosen channels and their creators, plus only the sub-channels ticked.
+// Never saved searches, watch history or the API key.
+function openExportDialog(curId) {
+  const modal = openModal(`
+    <h2>Export channels</h2>
+    <p class="help" style="margin-top:0">Choose what to share. The file has the channels and their creators, plus any sub-channels you tick.
+      Saved searches, watch history and your API key are never included.</p>
+    <label class="check select-all"><input type="checkbox" id="ex-all"> <b>Select all</b></label>
+    <div class="export-tree">${state.curations.map(c => `
+      <label class="check"><input type="checkbox" data-cur="${c.id}" ${c.id === curId ? 'checked' : ''}>
+        <span>${esc(c.name)} <span class="muted small">· ${c.creatorIds.length} ${c.creatorIds.length === 1 ? 'creator' : 'creators'}</span></span></label>
+      ${c.subs.map(s => `
+      <label class="check sub"><input type="checkbox" data-parent="${c.id}" data-sub="${s.id}"> <span>› ${esc(s.name)}</span></label>`).join('')}`).join('')}
+    </div>
+    <div class="player-actions" style="margin-top:16px">
+      <button class="btn primary" id="ex-go"></button>
+      <button class="btn" id="ex-cancel">Cancel</button>
+    </div>`);
+  const all = modal.querySelector('#ex-all');
+  const boxes = [...modal.querySelectorAll('.export-tree input')];
+  const curBox = id => modal.querySelector(`[data-cur="${id}"]`);
+  const go = modal.querySelector('#ex-go');
+  const refresh = () => {
+    const ticked = boxes.filter(b => b.checked).length;
+    all.checked = ticked === boxes.length;
+    all.indeterminate = ticked > 0 && ticked < boxes.length;
+    const n = boxes.filter(b => b.dataset.cur && b.checked).length;
+    go.textContent = n ? `Export ${n} ${n === 1 ? 'channel' : 'channels'}` : 'Export';
+    go.disabled = !n;
+  };
+  boxes.forEach(b => b.addEventListener('change', () => {
+    // A sub-channel can't travel without its channel, and unticking a channel unticks its sub-channels.
+    if (b.dataset.sub && b.checked) curBox(b.dataset.parent).checked = true;
+    if (b.dataset.cur && !b.checked) boxes.filter(x => x.dataset.parent === b.dataset.cur).forEach(x => { x.checked = false; });
+    refresh();
+  }));
+  all.addEventListener('change', () => { boxes.forEach(b => { b.checked = all.checked; }); refresh(); });
+  modal.querySelector('#ex-cancel').onclick = () => closeModal();
+  go.onclick = () => {
+    const chosen = state.curations.filter(c => curBox(c.id).checked).map(c => ({
+      name: c.name,
+      creatorIds: c.creatorIds,
+      subs: c.subs.filter(s => modal.querySelector(`[data-sub="${s.id}"]`).checked).map(s => ({ name: s.name, query: s.query })),
+    }));
+    const creators = creatorsFor(chosen);
+    chosen.forEach(c => { c.creatorIds = c.creatorIds.filter(id => creators[id]); });
+    downloadJSON({ app: 'curated-channels', version: 2, kind: 'share', exportedAt: new Date().toISOString(), curations: chosen, creators },
+      `curated-channels-${chosen.length === 1 ? slug(chosen[0].name) : chosen.length + '-channels'}-${ptDate()}.json`);
+    closeModal();
+    toast(chosen.length === 1 ? `Exported “${chosen[0].name}”.` : `Exported ${chosen.length} channels.`);
+  };
+  refresh();
+}
+
+// Backup: everything, for yourself. Channels, sub-channels, saved searches and
+// watch history (watched videos, progress and Up next). Not the API key.
+function exportBackup() {
+  if (!state.curations.length) { toast('There is nothing to back up yet.'); return; }
+  const pickSearch = s => ({ name: s.name, query: s.query });
+  downloadJSON({
+    app: 'curated-channels', version: 2, kind: 'backup', exportedAt: new Date().toISOString(),
+    curations: state.curations.map(c => ({
+      name: c.name, creatorIds: c.creatorIds, searches: c.searches.map(pickSearch),
+      subs: c.subs.map(s => ({ name: s.name, query: s.query, searches: s.searches.map(pickSearch) })),
+    })),
+    creators: creatorsFor(state.curations),
+    watched: [...state.watched],
+    progress: state.progress,
+    queue: state.queue,
+  }, `curated-channels-backup-${ptDate()}.json`);
+  toast('Backup saved.');
 }
 
 function pickImportFile() {
@@ -1527,8 +1830,9 @@ function pickImportFile() {
   input.click();
 }
 
-// Adds the file's channels. A channel with the same name as one you have gets
-// the new creators merged in; nothing you already have is removed.
+// Adds the file's channels (from a share or a backup). A channel with the same name
+// as one you have gets the new creators, sub-channels and saved searches merged in;
+// nothing you already have is removed. A backup also brings back watch history.
 async function importChannels(file) {
   let data;
   try {
@@ -1549,32 +1853,65 @@ async function importChannels(file) {
     };
     newCreators++;
   }
+  const cleanSearches = list => (Array.isArray(list) ? list : [])
+    .map(s => ({ name: String(s?.name || '').trim().slice(0, 80), query: String(s?.query || '').trim().slice(0, 500) }))
+    .filter(s => s.name && s.query);
+  const mergeSearches = (into, list) => list.forEach(s => {
+    if (!into.searches.some(x => x.query === s.query)) into.searches.push({ id: uid(), ...s });
+  });
+  let newSubs = 0;
+  const now = Date.now();
   for (const cur of data.curations) {
     const name = String(cur?.name || '').trim();
     if (!name) continue;
     const ids = (Array.isArray(cur.creatorIds) ? cur.creatorIds : []).filter(id => validId(id) && state.creators[id]);
-    const searches = (Array.isArray(cur.searches) ? cur.searches : [])
-      .map(s => ({ name: String(s?.name || '').trim().slice(0, 80), query: String(s?.query || '').trim().slice(0, 500) }))
+    const subs = (Array.isArray(cur.subs) ? cur.subs : [])
+      .map(s => ({ name: String(s?.name || '').trim().slice(0, 80), query: String(s?.query || '').trim().slice(0, 500), searches: cleanSearches(s?.searches) }))
       .filter(s => s.name && s.query);
-    const existing = state.curations.find(c => c.name.toLowerCase() === name.toLowerCase());
-    if (existing) {
-      ids.forEach(id => { if (!existing.creatorIds.includes(id)) existing.creatorIds.push(id); });
-      searches.forEach(s => { if (!existing.searches.some(x => x.query === s.query)) existing.searches.push({ id: uid(), ...s }); });
+    let target = state.curations.find(c => c.name.toLowerCase() === name.toLowerCase());
+    if (target) {
+      ids.forEach(id => { if (!target.creatorIds.includes(id)) target.creatorIds.push(id); });
       merged++;
-      firstId = firstId || existing.id;
     } else {
-      const c = { id: uid(), name, creatorIds: [...new Set(ids)], seenAt: Date.now(), searches: searches.map(s => ({ id: uid(), ...s })) };
-      state.curations.push(c);
+      target = { id: uid(), name, creatorIds: [...new Set(ids)], seenAt: now, searches: [], subs: [] };
+      state.curations.push(target);
       created++;
-      firstId = firstId || c.id;
     }
+    mergeSearches(target, cleanSearches(cur.searches));
+    for (const s of subs) {
+      let sub = target.subs.find(x => x.name.toLowerCase() === s.name.toLowerCase());
+      if (!sub) {
+        sub = { id: uid(), name: s.name, query: s.query, seenAt: now, searches: [] };
+        target.subs.push(sub);
+        newSubs++;
+      }
+      mergeSearches(sub, s.searches);
+    }
+    firstId = firstId || target.id;
   }
   if (!firstId) { toast('That file has no channels in it.', true); return; }
+  // Watch history from a backup: add to what's here, never undo anything.
+  let restoredHistory = false;
+  if (Array.isArray(data.watched)) {
+    data.watched.forEach(id => { if (typeof id === 'string') state.watched.add(id); });
+    restoredHistory = true;
+  }
+  if (data.progress && typeof data.progress === 'object') {
+    for (const [id, t] of Object.entries(data.progress)) {
+      if (!state.watched.has(id) && Number(t) > (state.progress[id] || 0)) state.progress[id] = Math.round(Number(t));
+    }
+  }
+  if (Array.isArray(data.queue)) {
+    data.queue.forEach(id => { if (typeof id === 'string' && !state.queue.includes(id) && !state.watched.has(id)) state.queue.push(id); });
+  }
+  if (restoredHistory) { saveWatched(); saveProgress(); saveQueue(); }
   save();
   const parts = [];
   if (created) parts.push(`added ${created} new ${created === 1 ? 'channel' : 'channels'}`);
   if (merged) parts.push(`merged into ${merged} existing ${merged === 1 ? 'channel' : 'channels'}`);
   if (newCreators) parts.push(`${newCreators} new ${newCreators === 1 ? 'creator' : 'creators'}`);
+  if (newSubs) parts.push(`${newSubs} ${newSubs === 1 ? 'sub-channel' : 'sub-channels'}`);
+  if (restoredHistory) parts.push('watch history restored');
   toast(`Import done: ${parts.join(', ')}.` +
     (state.apiKey ? '' : ' Add your API key in Settings to download their videos.'));
   selectCuration(firstId);
@@ -1728,9 +2065,8 @@ document.getElementById('open-settings').onclick = openSettings;
 const feedbackBtn = document.getElementById('open-feedback');
 if (feedbackBtn) feedbackBtn.onclick = openFeedback;
 const importBtn = document.getElementById('import-channels');
-const exportAllBtn = document.getElementById('export-all');
 if (importBtn) importBtn.onclick = pickImportFile;
-if (exportAllBtn) exportAllBtn.onclick = () => exportChannels(state.curations);
+document.getElementById('export-all')?.remove(); // removed in v1.5; a stale cached page may still have it
 renderQuota();
 renderSidebar();
 Promise.all([loadAllMeta(), loadQueueVideos()]).then(renderSidebar).catch(() => {});
