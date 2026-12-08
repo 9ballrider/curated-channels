@@ -21,7 +21,13 @@ a { color: var(--accent); }
 .small { font-size: 12px; }
 .hidden { display: none !important; }
 
-#app { display: grid; grid-template-columns: 240px 1fr; height: 100vh; }
+#app { display: grid; grid-template-columns: 240px 1fr; height: 100vh; visibility: visible !important; }
+
+.update-banner { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 30; background: var(--accent-2); border: 1px solid var(--accent); border-radius: 10px; padding: 10px 14px; display: flex; gap: 12px; align-items: center; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
+.changelog h3 { margin: 18px 0 6px; font-size: 16px; }
+.changelog h3 .muted { font-weight: 400; font-size: 13px; }
+.changelog ul { margin: 0; padding-left: 20px; line-height: 1.6; }
+.changelog .new { color: var(--accent); font-size: 12px; margin-left: 6px; }
 
 /* Sidebar */
 #sidebar { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 16px 12px; gap: 8px; overflow-y: auto; }

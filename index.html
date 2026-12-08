@@ -7,7 +7,8 @@
 <title>Curated Channels</title>
 <meta name="description" content="Build your own YouTube channels from the creators you choose, then browse and search only their videos.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%236aa8ff'/%3E%3Cpath d='M12 9l12 7-12 7z' fill='%230f1115'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="styles.css">
+<!-- Hidden until styles.css arrives, so the page never flashes unstyled. -->
+<style>html { background: #0f1115; } #app { visibility: hidden; }</style>
 </head>
 <body>
 <div id="app">
@@ -20,12 +21,33 @@
     <div class="sidebar-foot">
       <div id="quota" class="muted small"></div>
       <button id="open-settings" class="btn ghost">Settings</button>
+      <button id="version" class="btn ghost small muted" title="See what's new"></button>
     </div>
   </aside>
   <main id="main"></main>
 </div>
+<div id="update-banner" class="update-banner hidden" role="status"></div>
 <div id="modal-root"></div>
 <div id="toast" class="toast hidden" role="status"></div>
-<script src="app.js"></script>
+<script>
+  // version.txt is the single source of the app's version. Loading the styles and
+  // script with ?v=<version> makes browsers fetch fresh copies after every update.
+  (function () {
+    function load(v) {
+      window.APP_VERSION = v;
+      var q = v ? '?v=' + encodeURIComponent(v) : '';
+      var css = document.createElement('link');
+      css.rel = 'stylesheet';
+      css.href = 'styles.css' + q;
+      document.head.appendChild(css);
+      var js = document.createElement('script');
+      js.src = 'app.js' + q;
+      document.body.appendChild(js);
+    }
+    fetch('version.txt', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.text() : ''; })
+      .then(function (t) { load(t.trim()); }, function () { load(''); });
+  })();
+</script>
 </body>
 </html>

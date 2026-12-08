@@ -5,6 +5,36 @@
    creators you pick. Everything is stored in this browser.
    ============================================================ */
 
+/* ---------- Version and changelog ----------
+   To release: add an entry at the top of CHANGELOG, put the same number in
+   version.txt, commit, tag (vX.Y.Z) and push. Newest entry first. */
+const CHANGELOG = [
+  {
+    version: '1.1.0', date: '2026-12-08',
+    changes: [
+      'The version number now shows at the bottom of the sidebar. Click it to see what changed.',
+      'A “What’s new” note appears once after each update.',
+      'If a new version comes out while the app is open, a banner offers to reload.',
+    ],
+  },
+  {
+    version: '1.0.0', date: '2026-12-08',
+    changes: [
+      'First release: build channels from creators you pick, with each creator’s full video history.',
+      'Search inside a channel by title, tags and description.',
+      'Progress is saved as you watch. Videos count as watched at 90%, and you can mark them by hand.',
+      'Export a channel to share it, and import channels from friends.',
+    ],
+  },
+];
+const APP_VERSION = window.APP_VERSION || CHANGELOG[0].version;
+
+function cmpVersion(a, b) {
+  const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d; }
+  return 0;
+}
+
 const API = 'https://www.googleapis.com/youtube/v3/';
 const PAGE = 48;
 const STALE_MS = 3 * 60 * 60 * 1000; // auto-refresh a creator after 3 hours
@@ -977,7 +1007,57 @@ async function importChannels(file) {
   selectCuration(firstId);
 }
 
+/* ---------- Versions ---------- */
+function renderVersion() {
+  const b = document.getElementById('version');
+  if (!b) return;
+  b.textContent = `v${APP_VERSION} · What's new`;
+  b.onclick = () => showWhatsNew(null);
+}
+
+// sinceVersion = the version the person last saw; null shows the full history.
+function showWhatsNew(sinceVersion) {
+  const entries = CHANGELOG.filter(e => cmpVersion(e.version, APP_VERSION) <= 0);
+  const fresh = e => sinceVersion && cmpVersion(e.version, sinceVersion) > 0;
+  openModal(`
+    <h2>${sinceVersion ? `Updated to v${esc(APP_VERSION)}` : "What's new"}</h2>
+    <div class="changelog">${entries.map(e => `
+      <h3>v${esc(e.version)} <span class="muted">${esc(e.date)}</span>${fresh(e) ? '<span class="new">NEW</span>' : ''}</h3>
+      <ul>${e.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul>`).join('')}
+    </div>
+    <div style="margin-top:18px"><a href="https://github.com/9ballrider/curated-channels/releases" target="_blank" rel="noopener noreferrer">All releases on GitHub</a></div>`);
+}
+
+// Shows the "What's new" note once after an update. New users skip it.
+function announceUpdate() {
+  const seen = LS.get('seenVersion', null);
+  LS.set('seenVersion', APP_VERSION);
+  if (seen && cmpVersion(APP_VERSION, seen) > 0) showWhatsNew(seen);
+}
+
+let lastUpdateCheck = 0;
+async function checkForUpdate() {
+  if (Date.now() - lastUpdateCheck < 5 * 60 * 1000) return;
+  lastUpdateCheck = Date.now();
+  try {
+    const r = await fetch('version.txt', { cache: 'no-store' });
+    if (!r.ok) return;
+    const latest = (await r.text()).trim();
+    if (!/^\d+\.\d+\.\d+$/.test(latest) || cmpVersion(latest, APP_VERSION) <= 0) return;
+    const bar = document.getElementById('update-banner');
+    bar.innerHTML = `<span>Version ${esc(latest)} is available.</span>
+      <button class="btn primary" id="update-reload">Reload</button>
+      <button class="btn ghost" id="update-later">Later</button>`;
+    bar.classList.remove('hidden');
+    bar.querySelector('#update-reload').onclick = () => location.reload();
+    bar.querySelector('#update-later').onclick = () => bar.classList.add('hidden');
+  } catch { /* offline: try again later */ }
+}
+
 /* ---------- Start ---------- */
+renderVersion();
+setInterval(checkForUpdate, 30 * 60 * 1000);
+window.addEventListener('focus', checkForUpdate);
 document.getElementById('new-curation').onclick = () => {
   if (!state.apiKey) { openSettings(); return; }
   newCuration();
@@ -991,3 +1071,4 @@ renderQuota();
 renderSidebar();
 if (state.activeId && activeCuration()) selectCuration(state.activeId);
 else { state.activeId = state.curations[0]?.id || null; if (state.activeId) selectCuration(state.activeId); else renderMain(); }
+announceUpdate();
