@@ -10,6 +10,14 @@
    version.txt, commit, tag (vX.Y.Z) and push. Newest entry first. */
 const CHANGELOG = [
   {
+    version: '1.3.0', date: '2026-12-08',
+    changes: [
+      'Search now understands AND, OR and parentheses, like Google: "second brain" (obsidian OR notion) -beginner.',
+      'Type AND and OR in capitals. Once a search uses them, every word is required unless it’s joined with OR.',
+      'New “?” button next to the search box with search tips. Click an example to try it.',
+    ],
+  },
+  {
     version: '1.2.0', date: '2026-12-08',
     changes: [
       'Smarter search: adding words no longer hides results. Videos with all your words come first, then videos with some of them, below a divider.',
@@ -360,19 +368,136 @@ function parseQuery(q) {
   return { terms, phrases, excludes, whole: terms.length > 1 && all ? new RegExp(termRegex(all)) : null };
 }
 
+/* ---------- Boolean search: AND, OR, ( ) ----------
+   Used only when the search has AND, OR (in capitals) or parentheses. Then, as on
+   Google, every word is required unless joined with OR, and OR binds tighter than
+   AND: `brain obsidian OR notion` means brain AND (obsidian OR notion). */
+function tokenize(q) {
+  const out = [];
+  let i = 0;
+  while (i < q.length) {
+    const ch = q[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    if (ch === '(' || ch === ')') { out.push({ type: ch }); i++; continue; }
+    let neg = false;
+    if (ch === '-' && i + 1 < q.length && !/\s/.test(q[i + 1])) { neg = true; i++; }
+    if (q[i] === '(') { out.push({ type: '-' }); continue; } // -( group )
+    if (q[i] === '"') {
+      const end = q.indexOf('"', i + 1);
+      const text = end === -1 ? q.slice(i + 1) : q.slice(i + 1, end);
+      i = end === -1 ? q.length : end + 1;
+      out.push({ type: 'term', text, quoted: true, neg });
+      continue;
+    }
+    let j = i;
+    while (j < q.length && !/[\s()"]/.test(q[j])) j++;
+    const word = q.slice(i, j);
+    i = j;
+    if (!neg && (word === 'AND' || word === 'OR')) out.push({ type: word });
+    else out.push({ type: 'term', text: word, quoted: false, neg });
+  }
+  return out;
+}
+
+const TRUE_NODE = { op: 'true' };
+
+// Returns { root, terms } or null when the search has no operators.
+function parseBoolean(q) {
+  const raw = tokenize(q);
+  if (!raw.some(t => ['AND', 'OR', '(', ')'].includes(t.type))) return null;
+  // Drop ")" with no matching "(" so a typo doesn't split the search in two.
+  let depth = 0;
+  const tokens = raw.filter(t => {
+    if (t.type === '(') depth++;
+    if (t.type === ')') { if (!depth) return false; depth--; }
+    return true;
+  });
+  const terms = []; // words to rank and highlight (not the ones being excluded)
+  let p = 0;
+  const peek = () => tokens[p];
+
+  function termNode(t, negated) {
+    const text = norm(t.text.trim()).replace(/\s+/g, ' ');
+    if (!/[a-z0-9]/.test(text)) return TRUE_NODE;
+    const stop = !t.quoted && STOPWORDS.has(text);
+    if (stop && !negated) return TRUE_NODE; // "the", "how" etc. don't narrow results
+    const term = { text, re: new RegExp(termRegex(text)), hl: termRegex(text, true), stop: false };
+    if (!negated) terms.push(term);
+    return { op: 'term', term };
+  }
+  function parseUnary(negated) {
+    const t = tokens[p++];
+    if (!t || t.type === ')' || t.type === 'AND' || t.type === 'OR') return TRUE_NODE; // stray operator
+    if (t.type === '-') return { op: 'not', kid: parseUnary(!negated) };
+    if (t.type === '(') {
+      const e = parseAnd(negated);
+      if (peek()?.type === ')') p++;
+      return e;
+    }
+    const node = termNode(t, t.neg !== negated);
+    return t.neg ? { op: 'not', kid: node } : node;
+  }
+  function parseOr(negated) {
+    const kids = [parseUnary(negated)];
+    while (peek()?.type === 'OR') {
+      p++;
+      if (!peek() || [')', 'AND', 'OR'].includes(peek().type)) break;
+      kids.push(parseUnary(negated));
+    }
+    return kids.length === 1 ? kids[0] : { op: 'or', kids };
+  }
+  function parseAnd(negated) {
+    const kids = [];
+    while (p < tokens.length && peek().type !== ')') {
+      if (peek().type === 'AND' || peek().type === 'OR') { p++; continue; }
+      kids.push(parseOr(negated));
+    }
+    return kids.length === 1 ? kids[0] : kids.length ? { op: 'and', kids } : TRUE_NODE;
+  }
+
+  const kids = [];
+  while (p < tokens.length) {
+    if (peek().type === ')') { p++; continue; } // unmatched ")"
+    kids.push(parseAnd(false));
+  }
+  const root = kids.length === 1 ? kids[0] : kids.length ? { op: 'and', kids } : TRUE_NODE;
+  return { root, terms };
+}
+
+function evalNode(node, v) {
+  switch (node.op) {
+    case 'true': return true;
+    case 'term': return node.term.re.test(v._t) || node.term.re.test(v._g) || node.term.re.test(v._d);
+    case 'not': return !evalNode(node.kid, v);
+    case 'and': return node.kids.every(k => evalNode(k, v));
+    case 'or': return node.kids.some(k => evalNode(k, v));
+  }
+  return true;
+}
+
+// Words to highlight for either kind of search.
+function highlightTerms(q) {
+  const b = parseBoolean(q);
+  return (b ? b.terms : parseQuery(q).terms).filter(t => !t.stop);
+}
+
 // Returns matching videos with v._score (higher is better) and v._full (has every word).
-function searchVideos(list, pq) {
+// With keepAll, every video in the list is kept and only scored (boolean search
+// has already decided which videos match).
+function searchVideos(list, pq, { keepAll = false, total = list.length } = {}) {
   const { terms, phrases, excludes, whole } = pq;
   const rows = [];
   for (const v of list) {
     if (excludes.some(x => x.re.test(v._t) || x.re.test(v._g) || x.re.test(v._d))) continue;
     // Bits: 4 = in title, 2 = in tags, 1 = in description.
     const hits = terms.map(t => (t.re.test(v._t) ? 4 : 0) | (t.re.test(v._g) ? 2 : 0) | (t.re.test(v._d) ? 1 : 0));
-    if (phrases.some((_, i) => !hits[i])) continue;
-    if (terms.length && !terms.some((t, i) => hits[i] && !t.stop)) continue;
+    if (!keepAll) {
+      if (phrases.some((_, i) => !hits[i])) continue;
+      if (terms.length && !terms.some((t, i) => hits[i] && !t.stop)) continue;
+    }
     rows.push({ v, hits });
   }
-  const n = Math.max(list.length, 1);
+  const n = Math.max(total, 1);
   const weight = terms.map((t, i) => {
     const df = rows.reduce((c, r) => c + (r.hits[i] ? 1 : 0), 0) || 1;
     return Math.log(1 + n / df) * (t.stop ? 0.2 : 1);
@@ -382,7 +507,7 @@ function searchVideos(list, pq) {
     hits.forEach((h, i) => { s += weight[i] * ((h & 4 ? 10 : 0) + (h & 2 ? 5 : 0) + (h & 1 ? 2 : 0)); });
     if (whole) { if (whole.test(v._t)) s += 30; else if (whole.test(v._g) || whole.test(v._d)) s += 10; }
     v._score = s;
-    v._full = terms.every((t, i) => t.stop || hits[i]);
+    v._full = keepAll || terms.every((t, i) => t.stop || hits[i]);
     return v;
   });
 }
@@ -415,10 +540,17 @@ function filteredVideos() {
     newest: (a, b) => b.publishedAt.localeCompare(a.publishedAt),
   };
   const q = state.query.trim();
+  const cmp = by[sort] || by.newest;
+  const bq = q ? parseBoolean(q) : null;
+  if (bq) {
+    // AND / OR / ( ): only exact matches, ranked by the words being searched for.
+    const matched = list.filter(v => evalNode(bq.root, v));
+    return searchVideos(matched, { terms: bq.terms, phrases: [], excludes: [], whole: null }, { keepAll: true, total: list.length })
+      .sort(cmp);
+  }
   const pq = q ? parseQuery(q) : null;
   if (pq && (pq.terms.length || pq.excludes.length)) {
     // Videos with every word first, then partial matches, each in the chosen order.
-    const cmp = by[sort] || by.newest;
     return searchVideos(list, pq).sort((a, b) => (b._full - a._full) || cmp(a, b));
   }
   list.forEach(v => { v._full = true; });
@@ -441,7 +573,7 @@ function ago(iso) {
   return 'just now';
 }
 function highlight(text, q) {
-  const terms = parseQuery(q || '').terms.filter(t => !t.stop);
+  const terms = highlightTerms(q || '');
   if (!terms.length) return esc(text);
   const re = new RegExp('(' + terms.sort((a, b) => b.text.length - a.text.length).map(t => t.hl).join('|') + ')', 'gi');
   // Match against the same accent-free text search uses, then mark the original characters.
@@ -545,6 +677,7 @@ function renderMain() {
     <div id="status" class="muted small"></div>
     <div class="toolbar">
       <div class="search"><input id="search" type="search" placeholder="Search videos in ${esc(cur.name)}…   (press / to focus)" value="${esc(state.query)}" autocomplete="off"></div>
+      <button class="btn" id="search-help" title="Search tips" aria-label="Search tips">?</button>
       <select id="sort" title="Sort">
         <option value="relevance">Best match</option>
         <option value="newest">Newest</option>
@@ -574,6 +707,7 @@ function renderMain() {
   main.querySelector('#refresh').onclick = () => syncCuration({ force: true });
   main.querySelector('#rename').onclick = renameCuration;
   main.querySelector('#export-one').onclick = () => exportChannels([cur]);
+  main.querySelector('#search-help').onclick = showSearchHelp;
   main.querySelector('#delete').onclick = deleteCuration;
 
   let t;
@@ -1078,6 +1212,34 @@ async function importChannels(file) {
   toast(`Import done: ${parts.join(', ')}.` +
     (state.apiKey ? '' : ' Add your API key in Settings to download their videos.'));
   selectCuration(firstId);
+}
+
+function showSearchHelp() {
+  const rows = [
+    ['second brain', 'Videos with all the words first, then videos with some of them.'],
+    ['"second brain"', 'Exact phrase. Only videos that contain it.'],
+    ['-beginner', 'Leaves out videos with this word. Works with phrases too: -"for beginners".'],
+    ['obsidian OR notion', 'Either word.'],
+    ['ai AND agents', 'Both words.'],
+    ['"second brain" (obsidian OR notion) -beginner', 'Group with parentheses. Here: the phrase, plus Obsidian or Notion, but not “beginner”.'],
+  ];
+  const modal = openModal(`
+    <h2>Search tips</h2>
+    <table class="tips">${rows.map(([ex, what]) => `
+      <tr><td><button class="example" data-q="${esc(ex)}">${esc(ex)}</button></td><td>${esc(what)}</td></tr>`).join('')}
+    </table>
+    <div class="help" style="margin-top:14px">
+      Type AND and OR in capitals. Once a search uses AND, OR or parentheses, every word is required
+      unless it's joined with OR, just like Google.<br>
+      Search looks in titles, tags and descriptions. Click an example to try it.
+    </div>`);
+  modal.querySelectorAll('.example').forEach(b => b.onclick = () => {
+    closeModal();
+    const s = document.getElementById('search');
+    s.value = b.dataset.q;
+    s.dispatchEvent(new Event('input'));
+    s.focus();
+  });
 }
 
 /* ---------- Versions ---------- */
